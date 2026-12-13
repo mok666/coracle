@@ -3,6 +3,7 @@
 # runbook の手順どおりに Node 登録・Ready・heartbeat Lease の更新・子 Facet の SQLite を確かめる。
 # Linux(root で kubelet を動かせ、containerd の CRI が有効な環境)で実行する。
 set -euo pipefail
+trap 'echo "ERROR: line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 KUBELET_VERSION="${KUBELET_VERSION:-v1.34.0}"
 WORK="${WORK:-$(mktemp -d)}"
@@ -76,11 +77,20 @@ fi
 echo "Node ${NODE} is Ready"
 
 lease_url="https://${ADDR}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/${NODE}"
-first=$(api "$lease_url" | jq -r '.spec.renewTime')
+# kubelet の status で Node が先に Ready になることがあるので、Lease ができるまで待つ。
+first=""
+for _ in $(seq 1 60); do
+  if lease=$(api "$lease_url" 2>/dev/null); then
+    first=$(jq -r '.spec.renewTime' <<<"$lease")
+    break
+  fi
+  sleep 1
+done
+[ -n "$first" ] || { echo "ERROR: heartbeat Lease ${NODE} was never created"; exit 1; }
 echo "first renewTime: $first"
 renewed=""
 for _ in $(seq 1 60); do
-  now=$(api "$lease_url" | jq -r '.spec.renewTime')
+  now=$(api "$lease_url" | jq -r '.spec.renewTime') || now="$first"
   if [ "$now" != "$first" ]; then renewed="$now"; break; fi
   sleep 1
 done
