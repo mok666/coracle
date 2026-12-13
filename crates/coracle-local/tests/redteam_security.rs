@@ -1555,6 +1555,59 @@ async fn redteam_second_supervisor_cannot_hijack_the_data_directory() {
     second.shutdown().await;
 }
 
+/// The lock belongs to the SQLite handles themselves: a caller that still holds a
+/// clone of the control plane after `shutdown` keeps the directory locked, so no
+/// successor can open the same `cluster.sqlite` concurrently. Dropping the clone frees it.
+#[tokio::test]
+async fn redteam_retained_control_plane_clone_keeps_the_data_directory_locked() {
+    let dir = TempDir::new().unwrap();
+    let first = start_server(test_config(dir.path())).await.unwrap();
+    let retained = std::sync::Arc::clone(&first.runtime().cp);
+    first.shutdown().await;
+
+    let err = start_server(test_config(dir.path())).await.unwrap_err();
+    assert!(err.to_string().contains("already in use"), "{err}");
+
+    drop(retained);
+    let second = start_server(test_config(dir.path())).await.unwrap();
+    second.shutdown().await;
+}
+
+/// Self-signed TLS material lives under the data directory, so it is generated only
+/// after the lock is taken: a process that loses the race neither mints nor overwrites
+/// the CA the owner is serving.
+#[tokio::test]
+async fn redteam_lock_loser_never_touches_the_tls_material() {
+    let dir = TempDir::new().unwrap();
+    // Fresh directory owned by someone else: nothing may be created under tls/.
+    let held = coracle_local::DataDirLock::acquire(dir.path()).unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.self_signed_tls = Some(Vec::new());
+    let err = start_server(cfg).await.unwrap_err();
+    assert!(err.to_string().contains("already in use"), "{err}");
+    assert!(!coracle_local::tls::self_signed_dir(dir.path()).exists());
+    drop(held);
+
+    let mut cfg = test_config(dir.path());
+    cfg.self_signed_tls = Some(Vec::new());
+    let owner = start_server(cfg).await.unwrap();
+    let ca_path = coracle_local::tls::self_signed_ca_path(dir.path());
+    let ca_before = std::fs::read(&ca_path).unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.self_signed_tls = Some(vec!["other.example".to_owned()]);
+    assert!(start_server(cfg).await.is_err());
+    assert_eq!(
+        std::fs::read(&ca_path).unwrap(),
+        ca_before,
+        "owner's CA intact"
+    );
+    assert_eq!(
+        owner.ca_pem().map(str::as_bytes),
+        Some(ca_before.as_slice())
+    );
+    owner.shutdown().await;
+}
+
 /// A guest module without the Coracle ABI (no exports) is rejected at startup — before
 /// the listener reports ready — instead of failing on the first namespaced write.
 #[tokio::test]

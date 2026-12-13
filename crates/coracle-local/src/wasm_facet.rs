@@ -6,6 +6,9 @@ use core::fmt;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::data_dir_lock::DataDirLock;
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, TypedFunc};
 
 /// Fuel granted to the startup ABI probe (independent of the per-request limit).
@@ -176,6 +179,9 @@ pub struct WasmtimeFacetSupervisor {
     module_import_count: usize,
     fuel_limit: u64,
     slots: BTreeMap<FacetId, FacetSlot>,
+    /// Declared after `slots`, so the directory is unlocked only after every facet's
+    /// SQLite file is closed.
+    data_dir_lock: Option<Arc<DataDirLock>>,
 }
 
 impl fmt::Debug for WasmtimeFacetSupervisor {
@@ -254,9 +260,15 @@ impl WasmtimeFacetSupervisor {
             module_import_count,
             fuel_limit,
             slots: BTreeMap::new(),
+            data_dir_lock: None,
         };
         sup.restore_persisted_facets()?;
         Ok(sup)
+    }
+
+    /// Makes this supervisor co-own the data directory lock (see `DataDirLock`).
+    pub fn hold_data_dir_lock(&mut self, lock: Arc<DataDirLock>) {
+        self.data_dir_lock = Some(lock);
     }
 
     /// Scans `facets_dir` and re-registers every persisted `ns-<name>.sqlite` Child Facet

@@ -72,6 +72,18 @@ pub struct DeletePreconditions {
 }
 
 impl DeletePreconditions {
+    /// Rejects malformed preconditions before anything (including a durable intent) is
+    /// recorded: an explicit empty uid is not "no uid" — treating it so would let a
+    /// queued delete hit whatever incarnation exists once the facet recovers.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.uid.as_deref() == Some("") {
+            return Err(ApiError::Invalid {
+                reason: "preconditions.uid must not be empty".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Checks the preconditions against the object currently stored under the name.
     fn check(&self, current: &KubeObject) -> Result<(), ApiError> {
         if let Some(uid) = &self.uid {
@@ -662,7 +674,11 @@ where
         check_cas(expected_rv, pod.meta.resource_version)?;
         let prev = KubeObject::Pod(pod.clone());
         let next_rv = self.store.allocate_rv()?;
-        pod.meta.finalizers.retain(|f| !finalizers.contains(f));
+        let removing: std::collections::BTreeSet<&str> =
+            finalizers.iter().map(String::as_str).collect();
+        pod.meta
+            .finalizers
+            .retain(|f| !removing.contains(f.as_str()));
         pod.meta.resource_version = next_rv;
 
         let wrapped = KubeObject::Pod(pod.clone());
@@ -715,6 +731,7 @@ where
         name: &str,
         preconditions: &DeletePreconditions,
     ) -> Result<ResourceVersion, ApiError> {
+        preconditions.validate()?;
         self.authorize(
             caller,
             AuthzRequest {
@@ -812,6 +829,7 @@ where
         key: &ResourceKey,
         preconditions: &DeletePreconditions,
     ) -> Result<DeleteOutcome, ApiError> {
+        preconditions.validate()?;
         match key.kind {
             ResourceKind::Pod => {
                 let namespace = key.namespace.clone().unwrap_or_default();
@@ -1253,6 +1271,7 @@ where
         }
 
         let mut scheduled = Vec::new();
+        let mut batch: Vec<((String, String), FacetIntent)> = Vec::new();
         let facets = self.facets.active_facets();
         for facet in facets {
             let FacetId::Namespace(ns) = facet.clone() else {
@@ -1285,18 +1304,36 @@ where
 
                 let target_rv = self.store.allocate_rv()?;
                 self.authoritative_bindings
-                    .insert(bind_key, chosen_node.clone());
+                    .insert(bind_key.clone(), chosen_node.clone());
                 if let Some(c) = load.get_mut(&chosen_node) {
                     *c = c.saturating_add(1);
                 }
-                self.enqueue_intent(FacetIntent::BindPod {
+                let intent = FacetIntent::BindPod {
                     namespace: ns.clone(),
                     name: pod.meta.name.clone(),
                     uid: pod.meta.uid.clone(),
                     target_rv,
                     node_name: chosen_node.clone(),
-                })?;
+                };
+                self.intent_queue.push(intent.clone());
+                batch.push((bind_key, intent));
                 scheduled.push((ns.clone(), pod.meta.name, chosen_node));
+            }
+        }
+
+        // The reservations and their BindPod intents are one state transition (P4):
+        // persist the whole placement batch once, and on failure roll back both so the
+        // scheduler retries those Pods on its next pass instead of skipping them behind
+        // a reservation with nothing left to apply it.
+        if !batch.is_empty() {
+            if let Err(e) = self.persist_supervisor_state() {
+                for (bind_key, intent) in &batch {
+                    self.authoritative_bindings.remove(bind_key);
+                    if let Some(pos) = self.intent_queue.iter().rposition(|i| i == intent) {
+                        self.intent_queue.remove(pos);
+                    }
+                }
+                return Err(e);
             }
         }
 

@@ -1,7 +1,7 @@
 ---
 title: Standalone隔離ランタイム 実kubelet接続 手順書
 status: current
-updated: 2026-12-13
+updated: 2026-12-14
 sources:
   - docs/plans/0001-coracle-mvp-control-plane.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
@@ -53,7 +53,7 @@ flowchart LR
 
 ## 起動とkubeconfig生成の手順
 
-既定の待ち受けはTLSです。証明書を指定しなければ、初回起動時に`<data-dir>/tls/`へ自己署名のCA証明書(`ca.crt`)とサーバー証明書・鍵(`server.crt`、`server.key`、いずれも0600)を作ります。CAの秘密鍵は保存しないので、作り直すときは`tls/`を消して再起動します。kubeconfigの生成はこの`ca.crt`を`certificate-authority-data`へ埋め込むため、サーバーを一度起動してから行います。client-goは`http://`の接続先にBearerトークンを送らないので、実kubeletは必ずHTTPSでつなぎます。
+既定の待ち受けはTLSです。証明書を指定しなければ、初回起動時に`<data-dir>/tls/`へ自己署名のCA証明書(`ca.crt`)とサーバー証明書・鍵(`server.crt`、`server.key`、いずれも0600)を作ります。作るのはデータディレクトリのロックを取った後で、一時ディレクトリに書いてfsyncしてから`tls/`へ一度に改名します。再起動時は、3つのファイルがそろい、鍵が証明書と合い、サーバー証明書が保存したCAで検証でき、必要な名前(`localhost`、ループバック、bindのIP、`--tls-san`)をすべて含むときだけ使い回します。どれかが欠けたり壊れたりしていれば、まとめて作り直します。CAの秘密鍵は保存しないので、作り直すとCAも変わり、kubeconfigの生成からやり直します。kubeconfigの生成はこの`ca.crt`を`certificate-authority-data`へ埋め込むため、サーバーを一度起動してから行います。client-goは`http://`の接続先にBearerトークンを送らないので、実kubeletは必ずHTTPSでつなぎます。
 
 ```bash
 # 1. 共通 wasm32 バイナリと coracle-local をビルドする
@@ -132,6 +132,17 @@ sudo kubelet \
 | Node informer | kubeletのログに`failed to list *v1.Node`が出ない | `fieldSelector=metadata.name=worker-1`のLIST/Watchが通る |
 | 固定資格の拒否 | `curl --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer admin" https://127.0.0.1:6443/api/v1/nodes` | `401`(`Status`、`reason: Unauthorized`) |
 | 子Facet SQLite分離 | 管理者で`POST /api/v1/namespaces`(`metadata.name: e2e`)の後に`ls ./coracle-data/facets/` | `ns-e2e.sqlite`が作られる |
+
+CIの`hack/e2e/kubelet-e2e.sh`は、上の確認に続けてPlan 0001のScenario 1〜5を実kubelet 1台で確かめます。PodのRunningはテストがPATCHで作るのではなく、kubeletがcontainerdでコンテナを実際に起動して報告したものです。
+
+| シナリオ | スクリプトの操作 | 期待結果 |
+|---|---|---|
+| Scenario 2 | `e2e`にPod `web`(`registry.k8s.io/pause`、Secret `app-ref`をvolumeで参照)を作る | Schedulerが`worker-1`へ割り当て、kubeletが`fieldSelector=spec.nodeName`のWatchで受けてコンテナを起動し、`Running`になる。containerdに`io.kubernetes.pod.name=web`のコンテナがある |
+| Scenario 4 | ノードのトークンで他Node・他ノードのLease・参照されていないSecret・Secret一覧を取る | すべて`403`。参照されているSecretと自Nodeは`200` |
+| Scenario 5 | ConfigMapを古い`resourceVersion`でPUTし、作成時のRVからWatchを再開する | `409`で更新されない。Watchは`MODIFIED`→`ADDED`×3をRV順に欠落なく届ける |
+| Scenario 3 | Finalizer付きPod `gc`を削除し、kubeletがコンテナを止めた後に`coracle-local`を再起動してからFinalizerを外す | 再起動後も削除中のまま残り、Finalizerを外すとGCで`404`になる |
+| Scenario 5(続き) | 再起動前のRVからWatchする | `410 Gone` |
+| Scenario 1(続き) | kubeletを止める | Leaseが切れてNodeが`Ready=True`でなくなる |
 
 Node登録とLease更新は親ストアの操作なので、それだけでは子Facetは作られません。空の`coracle-data`から始めたときは、先にNamespaceを作ってからSQLiteファイルを確かめます。
 

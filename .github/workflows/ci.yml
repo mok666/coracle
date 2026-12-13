@@ -179,7 +179,7 @@ jobs:
           sudo systemctl restart containerd
           sudo swapoff -a || true
 
-      - name: Run real kubelet against coracle-local (register, Ready, Lease renew, facet SQLite)
+      - name: Run real kubelet against coracle-local (Plan 0001 Scenarios 1-5)
         run: bash hack/e2e/kubelet-e2e.sh
 
   msrv:

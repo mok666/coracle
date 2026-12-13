@@ -61,14 +61,14 @@ fn config(dir: &Path) -> StandaloneConfig {
 async fn tls_endpoint_is_trusted_through_the_generated_kubeconfig() {
     let dir = TempDir::new().unwrap();
     let mut cfg = config(dir.path());
-    let material =
-        coracle_local::tls::ensure_self_signed(dir.path(), "127.0.0.1".parse().unwrap(), &[])
-            .unwrap();
-    cfg.tls = Some(material.clone());
+    // The self-signed material is minted by the server itself, under the data-dir lock.
+    cfg.self_signed_tls = Some(Vec::new());
     let srv = start_server(cfg).await.unwrap();
     let base = srv.base_url();
     assert!(base.starts_with("https://127.0.0.1:"));
-    assert_eq!(srv.ca_pem(), Some(material.ca_pem.as_str()));
+    let on_disk =
+        std::fs::read_to_string(coracle_local::tls::self_signed_ca_path(dir.path())).unwrap();
+    assert_eq!(srv.ca_pem(), Some(on_disk.as_str()));
 
     // Build the client exactly from the kubeconfig a kubelet would load.
     let kc: serde_yaml::Value = serde_yaml::from_str(&coracle_local::generate_kubeconfig(

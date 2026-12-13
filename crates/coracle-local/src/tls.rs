@@ -111,20 +111,9 @@ fn last_pem_block(pem: &str) -> Option<String> {
     Some(block)
 }
 
-/// Returns the self-signed material of `data_dir`, generating it on first use.
-///
-/// The server certificate covers `localhost`, `127.0.0.1`, `::1`, the bind IP (when
-/// specific) and every extra `sans` entry (DNS names or IP literals).
-pub fn ensure_self_signed(
-    data_dir: &Path,
-    bind_ip: IpAddr,
-    sans: &[String],
-) -> Result<TlsMaterial, String> {
-    let dir = self_signed_dir(data_dir);
-    let (ca, cert, key) = (dir.join(CA_FILE), dir.join(CERT_FILE), dir.join(KEY_FILE));
-    if ca.exists() && cert.exists() && key.exists() {
-        return TlsMaterial::from_files(&cert, &key, Some(&ca));
-    }
+/// Names every self-signed server certificate must cover: `localhost`, the loopback
+/// addresses, the bind IP (when specific) and every extra SAN.
+fn required_names(bind_ip: IpAddr, sans: &[String]) -> Vec<String> {
     let mut names = vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
@@ -138,12 +127,138 @@ pub fn ensure_self_signed(
             names.push(san.clone());
         }
     }
+    names
+}
+
+/// Returns the self-signed material of `data_dir`, generating it on first use.
+///
+/// The caller must hold the data-directory lock (`start_server` does). Existing
+/// material is reused only when it is complete *and* coherent: the key matches the
+/// certificate, the server certificate chains to the stored CA and is currently valid
+/// for every required name. Anything else (a crash mid-write, a truncated or foreign
+/// file, a newly requested SAN) is replaced as a whole.
+///
+/// New material is written to a staging directory, fsynced, and renamed into place
+/// in one step, so `<data-dir>/tls/` is never observed half-written.
+pub fn ensure_self_signed(
+    data_dir: &Path,
+    bind_ip: IpAddr,
+    sans: &[String],
+) -> Result<TlsMaterial, String> {
+    let names = required_names(bind_ip, sans);
+    let dir = self_signed_dir(data_dir);
+    remove_leftover_staging(data_dir);
+    if dir.exists() {
+        match load_verified(&dir, &names) {
+            Ok(material) => return Ok(material),
+            Err(reason) => eprintln!(
+                "coracle-local: replacing the self-signed TLS material in {}: {reason}",
+                dir.display()
+            ),
+        }
+    }
     let material = generate(&names)?;
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    write_private(&key, material.key_pem.as_bytes())?;
-    write_private(&cert, material.cert_chain_pem.as_bytes())?;
-    write_private(&ca, material.ca_pem.as_bytes())?;
+    let staging = data_dir.join(format!("{STAGING_PREFIX}{}", std::process::id()));
+    let io =
+        |what: &str, p: &Path, e: std::io::Error| format!("cannot {what} {}: {e}", p.display());
+    fs::create_dir_all(&staging).map_err(|e| io("create", &staging, e))?;
+    write_private(&staging.join(KEY_FILE), material.key_pem.as_bytes())?;
+    write_private(&staging.join(CERT_FILE), material.cert_chain_pem.as_bytes())?;
+    write_private(&staging.join(CA_FILE), material.ca_pem.as_bytes())?;
+    sync_dir(&staging)?;
+    if dir.exists() {
+        // A directory rename cannot replace a non-empty directory: move the stale
+        // material aside first (still one rename each, so `tls/` is either the old
+        // complete set, absent, or the new complete set).
+        let stale = data_dir.join(format!("{STALE_PREFIX}{}", std::process::id()));
+        fs::rename(&dir, &stale).map_err(|e| io("move aside", &dir, e))?;
+        let _ = fs::remove_dir_all(&stale);
+    }
+    fs::rename(&staging, &dir).map_err(|e| io("install", &dir, e))?;
+    sync_dir(data_dir)?;
     Ok(material)
+}
+
+const STAGING_PREFIX: &str = "tls.staging-";
+const STALE_PREFIX: &str = "tls.stale-";
+
+/// Removes staging/stale directories left by a process that crashed mid-write. Safe
+/// because the caller holds the data-directory lock.
+fn remove_leftover_staging(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(STAGING_PREFIX) || name.starts_with(STALE_PREFIX) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Loads `<dir>/{ca.crt,server.crt,server.key}` and checks that they form one valid
+/// set for `names`.
+fn load_verified(dir: &Path, names: &[String]) -> Result<TlsMaterial, String> {
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{ServerName, UnixTime};
+
+    let (ca, cert, key) = (dir.join(CA_FILE), dir.join(CERT_FILE), dir.join(KEY_FILE));
+    for p in [&ca, &cert, &key] {
+        if !p.is_file() {
+            return Err(format!("{} is missing", p.display()));
+        }
+    }
+    // Parses the PEM and checks that the private key matches the certificate.
+    let material = TlsMaterial::from_files(&cert, &key, Some(&ca))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut ca_count = 0usize;
+    for ca_der in CertificateDer::pem_slice_iter(material.ca_pem.as_bytes()) {
+        let ca_der = ca_der.map_err(|_| "invalid CA certificate PEM".to_owned())?;
+        roots
+            .add(ca_der)
+            .map_err(|e| format!("invalid CA certificate: {e}"))?;
+        ca_count = ca_count.saturating_add(1);
+    }
+    if ca_count == 0 {
+        return Err("the CA file contains no certificate".to_owned());
+    }
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(material.cert_chain_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .map_err(|_| "invalid server certificate PEM".to_owned())?;
+    let Some((leaf, intermediates)) = chain.split_first() else {
+        return Err("the server certificate file contains no certificate".to_owned());
+    };
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| format!("cannot build a certificate verifier: {e}"))?;
+    let now = UnixTime::now();
+    for name in names {
+        let server_name =
+            ServerName::try_from(name.clone()).map_err(|_| format!("invalid TLS name {name:?}"))?;
+        verifier
+            .verify_server_cert(leaf, intermediates, &server_name, &[], now)
+            .map_err(|e| format!("the server certificate is not valid for {name}: {e}"))?;
+    }
+    Ok(material)
+}
+
+/// Makes a directory's entries (new files, renames) durable. Directories cannot be
+/// opened for syncing on Windows, where NTFS journals the metadata itself.
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("cannot sync {}: {e}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Mints a fresh private CA and a server certificate signed by it.
@@ -223,6 +338,62 @@ mod tests {
             "material is persisted, not re-minted"
         );
         assert!(!format!("{first:?}").contains("PRIVATE KEY"));
+    }
+
+    fn material_dir(data_dir: &Path) -> PathBuf {
+        self_signed_dir(data_dir)
+    }
+
+    #[test]
+    fn partial_material_from_an_interrupted_write_is_regenerated() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        // A crash after the key and an empty certificate were written.
+        let tls = material_dir(dir.path());
+        fs::create_dir_all(&tls).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tls.join(KEY_FILE), b"").unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(tls.join(CERT_FILE), b"").unwrap_or_else(|e| unreachable!("{e}"));
+        let m = ensure_self_signed(dir.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(m.server_config().is_ok());
+        assert!(load_verified(&tls, &required_names(ip, &[])).is_ok());
+        // Leftover staging directories of a crashed writer are cleaned up.
+        fs::create_dir_all(dir.path().join("tls.staging-999999"))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let again = ensure_self_signed(dir.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(m.ca_pem, again.ca_pem, "a coherent set is reused");
+        assert!(!dir.path().join("tls.staging-999999").exists());
+    }
+
+    #[test]
+    fn a_server_certificate_not_signed_by_the_stored_ca_is_regenerated() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        let first = ensure_self_signed(dir.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        // Swap in a CA from another set: key and leaf still match each other.
+        let foreign = generate(&["localhost".to_owned()]).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(
+            material_dir(dir.path()).join(CA_FILE),
+            foreign.ca_pem.as_bytes(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let second =
+            ensure_self_signed(dir.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_ne!(second.ca_pem, foreign.ca_pem);
+        assert_ne!(
+            second.ca_pem, first.ca_pem,
+            "the incoherent set was replaced"
+        );
+        assert!(load_verified(&material_dir(dir.path()), &required_names(ip, &[])).is_ok());
+    }
+
+    #[test]
+    fn a_newly_requested_san_regenerates_the_certificate() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        ensure_self_signed(dir.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        let sans = ["coracle.example".to_owned()];
+        ensure_self_signed(dir.path(), ip, &sans).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(load_verified(&material_dir(dir.path()), &required_names(ip, &sans)).is_ok());
     }
 
     #[test]

@@ -828,12 +828,38 @@ impl PodRefs {
     }
 }
 
+/// The wire spec of `pod` as a freshly decoded request would carry it.
+///
+/// Objects stored before `wire_spec_json` existed have it empty; their encoded form is
+/// synthesized from the typed fields (see `encode_object`). Comparing a client's update
+/// against this canonical form keeps a finalizer-only PATCH of such a Pod from looking
+/// like a spec change.
+#[must_use]
+pub fn canonical_wire_spec_json(pod: &Pod) -> String {
+    if !pod.spec.wire_spec_json.is_empty() {
+        return pod.spec.wire_spec_json.clone();
+    }
+    let encoded = encode_object(&KubeObject::Pod(pod.clone()));
+    let mut spec = encoded
+        .get("spec")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    spec.remove("nodeName");
+    spec.remove("serviceAccountName");
+    serde_json::to_string(&spec).unwrap_or_default()
+}
+
 fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpError> {
     let mut out = PodSpec {
         service_account_name: "default".to_owned(),
         ..PodSpec::default()
     };
     let Some(spec) = spec else {
+        // An omitted or `null` spec is the empty wire spec, exactly like `spec: {}`.
+        // The empty *string* is reserved for objects stored before `wire_spec_json`
+        // existed (see `canonical_wire_spec_json`).
+        "{}".clone_into(&mut out.wire_spec_json);
         return Ok(out);
     };
     // Fields the core owns (nodeName is set only by the scheduler's bind) are kept out
