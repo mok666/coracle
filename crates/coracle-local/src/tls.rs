@@ -238,8 +238,15 @@ fn load_verified(dir: &Path, names: &[String]) -> Result<TlsMaterial, String> {
             .map_err(|e| format!("cannot build a certificate verifier: {e}"))?;
     let now = UnixTime::now();
     for name in names {
+        // A wildcard SAN (`*.example.com`) is not a name a client connects to: check it
+        // with a concrete host it must cover, so a valid set is not re-minted (with a
+        // new CA) on every restart.
+        let probe = match name.strip_prefix("*.") {
+            Some(parent) => format!("coracle-wildcard-probe.{parent}"),
+            None => name.clone(),
+        };
         let server_name =
-            ServerName::try_from(name.clone()).map_err(|_| format!("invalid TLS name {name:?}"))?;
+            ServerName::try_from(probe).map_err(|_| format!("invalid TLS name {name:?}"))?;
         verifier
             .verify_server_cert(leaf, intermediates, &server_name, &[], now)
             .map_err(|e| format!("the server certificate is not valid for {name}: {e}"))?;
@@ -394,6 +401,22 @@ mod tests {
         let sans = ["coracle.example".to_owned()];
         ensure_self_signed(dir.path(), ip, &sans).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(load_verified(&material_dir(dir.path()), &required_names(ip, &sans)).is_ok());
+    }
+
+    #[test]
+    fn wildcard_san_material_is_reused_across_restarts() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        let sans = ["*.coracle.example".to_owned()];
+        let first =
+            ensure_self_signed(dir.path(), ip, &sans).unwrap_or_else(|e| unreachable!("{e}"));
+        let second =
+            ensure_self_signed(dir.path(), ip, &sans).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(first.ca_pem, second.ca_pem, "the CA is not re-minted");
+        // A certificate without the wildcard is still replaced.
+        let plain = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        ensure_self_signed(plain.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(load_verified(&material_dir(plain.path()), &required_names(ip, &sans)).is_err());
     }
 
     #[test]

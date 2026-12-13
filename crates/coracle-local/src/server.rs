@@ -444,13 +444,15 @@ async fn reject_dry_run(req: axum::extract::Request, next: axum::middleware::Nex
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
     if mutating {
-        let dry_run = req.uri().query().is_some_and(|q| {
-            q.split('&').any(|pair| {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                k == "dryRun" && !v.is_empty()
-            })
-        });
-        if dry_run {
+        // Decode the query exactly like the handlers' `Query` extractor does, so a
+        // percent-encoded key (`?%64ryRun=All`) cannot slip past this check.
+        let pairs = match Query::<Vec<(String, String)>>::try_from_uri(req.uri()) {
+            Ok(Query(pairs)) => pairs,
+            Err(_) => {
+                return error_response(&HttpError::bad_request("malformed query string"));
+            }
+        };
+        if pairs.iter().any(|(k, v)| k == "dryRun" && !v.is_empty()) {
             return error_response(&HttpError::bad_request("dryRun is not supported"));
         }
     }
