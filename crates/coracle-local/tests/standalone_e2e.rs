@@ -1,220 +1,194 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Tests-first Standalone Isolated Runtime E2E suite (Phase 1b).
+//! Standalone Isolated Runtime E2E suite (Phase 1b) over the standard Kubernetes wire format.
 //!
 //! Exercises the real `tokio` + `axum` Kubernetes HTTP/Watch server over TCP,
 //! real `wasmtime` sandboxed Child Facets executing `coracle_wasm.wasm`, and real
 //! independent SQLite files (`cluster.sqlite` and `facets/ns-<name>.sqlite`).
 
-use coracle_local::{generate_kubeconfig, start_server, StandaloneConfig};
-use coracle_ports::{
-    FacetId, FacetSupervisorPort, KubeObject, Namespace, Node, ObjectMeta, Pod, PodPhase, PodSpec,
-    ResourceVersion, Secret, SecretData, WatchEvent, WatchEventKind,
-};
-use futures_util::StreamExt;
+mod common;
+
+use common::*;
+use coracle_local::start_server;
+use coracle_ports::{FacetId, FacetSupervisorPort, ResourceVersion};
 use reqwest::Client;
-use serde_json::{json, Value};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use serde_json::json;
+use std::time::Duration;
 use tempfile::TempDir;
 
-fn test_config(dir: &TempDir) -> StandaloneConfig {
-    StandaloneConfig {
-        data_dir: dir.path().to_path_buf(),
-        wasm_module_path: StandaloneConfig::default_wasm_path(),
-        facet_fuel_limit: 50_000_000,
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        role_bindings: Vec::new(),
-        initial_time_ms: 10_000,
-    }
-}
+const LEASES: &str = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
 
-fn make_namespace(name: &str) -> KubeObject {
-    KubeObject::Namespace(Namespace {
-        meta: ObjectMeta::new(name, None),
-        phase: "Active".to_owned(),
-    })
-}
-
-fn make_node(name: &str) -> KubeObject {
-    KubeObject::Node(Node {
-        meta: ObjectMeta::new(name, None),
-        ready: true,
-        conditions: Vec::new(),
-    })
-}
-
-fn make_pod(ns: &str, name: &str, finalizers: Vec<&str>, secrets: Vec<&str>) -> KubeObject {
-    let mut meta = ObjectMeta::new(name, Some(ns.to_owned()));
-    meta.finalizers = finalizers.into_iter().map(str::to_owned).collect();
-    KubeObject::Pod(Pod {
-        meta,
-        spec: PodSpec {
-            node_name: None,
-            service_account_name: "default".to_owned(),
-            referenced_secrets: secrets.into_iter().map(str::to_owned).collect(),
-            referenced_config_maps: Vec::new(),
-            containers: vec!["nginx".to_owned()],
-        },
-        phase: PodPhase::Pending,
-    })
-}
-
-/// Scenario 1 over real HTTP: Health probes, Discovery (`/version`, `/api`, `/api/v1`,
-/// `/apis`, `/apis/coordination.k8s.io/v1`), Node registration, Lease renewal, and
-/// TTL expiry -> NotReady convergence persisted in `cluster.sqlite`.
+/// Scenario 1: health, discovery (standard APIGroupList), Node registration, kubelet-style
+/// Lease bootstrap (GET 404 -> POST -> PUT with RV), TTL expiry -> NotReady.
 #[tokio::test]
 async fn e2e_scenario_1_discovery_node_lease_and_notready_convergence() {
     let dir = TempDir::new().unwrap();
-    let srv = start_server(test_config(&dir)).await.unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
     let base = srv.base_url();
     let http = Client::new();
-
-    // Cluster SQLite exists on disk
     assert!(dir.path().join("cluster.sqlite").exists());
 
-    // Health endpoints
     for path in ["/healthz", "/livez", "/readyz"] {
-        let resp = http.get(format!("{base}{path}")).send().await.unwrap();
-        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            http.get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
     }
-
-    // Discovery endpoints matching kubelet bootstrap
     for path in [
         "/version",
         "/api",
         "/api/v1",
         "/apis",
+        "/apis/coordination.k8s.io",
         "/apis/coordination.k8s.io/v1",
     ] {
-        let resp = http
-            .get(format!("{base}{path}"))
-            .header("Authorization", "Bearer node:worker-1")
-            .send()
-            .await
-            .unwrap();
+        let resp = get(&http, &format!("{base}{path}"), NODE_W1).await;
         assert_eq!(resp.status(), 200, "discovery path {path} failed");
     }
-
-    // Register Node worker-1
-    let resp = http
-        .post(format!("{base}/api/v1/nodes"))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&make_node("worker-1"))
-        .send()
+    let groups: serde_json::Value = get(&http, &format!("{base}/apis"), NODE_W1)
+        .await
+        .json()
         .await
         .unwrap();
+    assert_eq!(groups["kind"], "APIGroupList");
+    let g = &groups["groups"][0];
+    assert_eq!(g["name"], "coordination.k8s.io");
+    assert_eq!(g["versions"][0]["groupVersion"], "coordination.k8s.io/v1");
+    assert_eq!(g["preferredVersion"]["version"], "v1");
+
+    let resp = post(
+        &http,
+        &format!("{base}/api/v1/nodes"),
+        NODE_W1,
+        &node_obj("worker-1"),
+    )
+    .await;
     assert_eq!(resp.status(), 201);
+    let node: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(node["kind"], "Node");
+    assert_eq!(node["apiVersion"], "v1");
 
-    // Renew Lease with 30s TTL
-    let lease_resp = http
-        .put(format!(
-            "{base}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-1"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&json!({ "lease_duration_ms": 30_000 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(lease_resp.status(), 200);
+    // kubelet Lease bootstrap: GET 404 -> POST create -> PUT renew with CAS
+    assert_eq!(
+        get(&http, &format!("{base}{LEASES}/worker-1"), NODE_W1)
+            .await
+            .status(),
+        404
+    );
+    let created = post(
+        &http,
+        &format!("{base}{LEASES}"),
+        NODE_W1,
+        &lease_obj("kube-node-lease", "worker-1", 30),
+    )
+    .await;
+    assert_eq!(created.status(), 201);
+    let created: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(created["spec"]["leaseDurationSeconds"], 30);
+    let mut renew = created.clone();
+    renew["spec"]["leaseDurationSeconds"] = json!(30);
+    let renewed = put(&http, &format!("{base}{LEASES}/worker-1"), NODE_W1, &renew).await;
+    assert_eq!(renewed.status(), 200);
+    let renewed: serde_json::Value = renewed.json().await.unwrap();
+    assert!(rv_of(&renewed) > rv_of(&created));
+    // Stale RV renewal -> 409
+    assert_eq!(
+        put(&http, &format!("{base}{LEASES}/worker-1"), NODE_W1, &renew)
+            .await
+            .status(),
+        409
+    );
 
-    // Advance deterministic clock past TTL and reconcile leases
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.clock_mut().advance(35_000).unwrap();
         let expired = cp.reconcile_leases().unwrap();
         assert_eq!(expired, vec!["worker-1".to_owned()]);
     }
-
-    // Verify Node converged to NotReady via HTTP GET
-    let node_obj: KubeObject = http
-        .get(format!("{base}/api/v1/nodes/worker-1"))
-        .header("Authorization", "Bearer node:worker-1")
-        .send()
+    let node: serde_json::Value = get(&http, &format!("{base}/api/v1/nodes/worker-1"), NODE_W1)
         .await
-        .unwrap()
         .json()
         .await
         .unwrap();
-    let KubeObject::Node(node) = node_obj else {
-        panic!("expected Node");
-    };
-    assert!(!node.ready);
+    assert_eq!(node["status"]["conditions"][0]["type"], "Ready");
+    assert_eq!(node["status"]["conditions"][0]["status"], "False");
 
-    srv.shutdown();
+    srv.shutdown().await;
 }
 
-/// Scenario 2 over real TCP Chunked HTTP Watch: Pod creation -> Scheduler single-bind ->
-/// live Chunked HTTP Watch (`?watch=true&fieldSelector=spec.nodeName=worker-1`) receives
-/// the scheduled Pod -> kubelet PATCHes `/status` to Running.
+/// Scenario 2: Pod create -> Scheduler single-bind -> node Watch
+/// (`fieldSelector=spec.nodeName=worker-1`) sees the Pod *enter* its set as ADDED ->
+/// kubelet updates `/status` with a standard merge patch.
 #[tokio::test]
 async fn e2e_scenario_2_pod_schedule_chunked_watch_and_running_status() {
     let dir = TempDir::new().unwrap();
-    let srv = start_server(test_config(&dir)).await.unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
     let base = srv.base_url();
     let http = Client::new();
 
-    // Bootstrap namespace, node, and active lease
     assert_eq!(
-        http.post(format!("{base}/api/v1/namespaces"))
-            .header("Authorization", "Bearer admin")
-            .json(&make_namespace("default"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        201
-    );
-    assert_eq!(
-        http.post(format!("{base}/api/v1/nodes"))
-            .header("Authorization", "Bearer node:worker-1")
-            .json(&make_node("worker-1"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        201
-    );
-    assert_eq!(
-        http.put(format!(
-            "{base}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-1"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&json!({ "lease_duration_ms": 60_000 }))
-        .send()
+        post(
+            &http,
+            &format!("{base}/api/v1/namespaces"),
+            ADMIN,
+            &ns_obj("default")
+        )
         .await
-        .unwrap()
         .status(),
-        200
+        201
+    );
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}/api/v1/nodes"),
+            NODE_W1,
+            &node_obj("worker-1")
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}{LEASES}"),
+            NODE_W1,
+            &lease_obj("kube-node-lease", "worker-1", 60)
+        )
+        .await
+        .status(),
+        201
     );
 
-    // Create Pod in default namespace -> persisted into independent `facets/ns-default.sqlite`
-    let created: KubeObject = http
-        .post(format!("{base}/api/v1/namespaces/default/pods"))
-        .header("Authorization", "Bearer admin")
-        .json(&make_pod("default", "web-1", vec![], vec![]))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let created_rv = created.meta().resource_version.value();
+    let created: serde_json::Value = post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods"),
+        ADMIN,
+        &pod_obj("default", "web-1", &[], &[]),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created["kind"], "Pod");
+    assert_eq!(created["status"]["phase"], "Pending");
+    let created_rv = rv_of(&created);
     assert!(dir.path().join("facets").join("ns-default.sqlite").exists());
 
-    // Open real Chunked HTTP Watch stream as worker-1 with fieldSelector=spec.nodeName=worker-1
-    let watch_resp = http
-        .get(format!(
-            "{base}/api/v1/namespaces/default/pods?watch=true&resourceVersion={created_rv}&fieldSelector=spec.nodeName=worker-1"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .send()
-        .await
-        .unwrap();
+    let watch_resp = get(
+        &http,
+        &format!("{base}/api/v1/pods?watch=true&resourceVersion={created_rv}&fieldSelector=spec.nodeName%3Dworker-1"),
+        NODE_W1,
+    )
+    .await;
     assert_eq!(watch_resp.status(), 200);
-    let mut stream = watch_resp.bytes_stream();
+    let mut w = WatchReader::new(watch_resp);
 
-    // Trigger minimal Scheduler -> single-binds web-1 to worker-1 & publishes Watch event
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         let bound = cp.schedule_pending_pods().unwrap();
@@ -228,174 +202,157 @@ async fn e2e_scenario_2_pod_schedule_chunked_watch_and_running_status() {
         );
     }
 
-    // Read live NDJSON Watch event from Chunked HTTP stream
-    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("watch stream timed out")
-        .expect("stream ended")
-        .expect("chunk read error");
-    let line = std::str::from_utf8(&first_chunk)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap();
-    let ev: WatchEvent = serde_json::from_str(line).unwrap();
-    assert_eq!(ev.kind, WatchEventKind::Modified);
-    let Some(KubeObject::Pod(bound_pod)) = ev.object else {
-        panic!("expected Pod in WatchEvent");
-    };
-    assert_eq!(bound_pod.spec.node_name.as_deref(), Some("worker-1"));
+    let ev = w.next(Duration::from_secs(5)).await.expect("watch frame");
+    assert_eq!(
+        ev["type"], "ADDED",
+        "pod entering the nodeName selector is ADDED: {ev}"
+    );
+    assert_eq!(ev["object"]["kind"], "Pod");
+    assert_eq!(ev["object"]["spec"]["nodeName"], "worker-1");
+    let bound_rv = rv_of(&ev["object"]);
 
-    // Kubelet reports Running status via PATCH /status with CAS
-    let status_resp = http
-        .patch(format!(
-            "{base}/api/v1/namespaces/default/pods/web-1/status"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&json!({
-            "phase": "Running",
-            "expected_rv": bound_pod.meta.resource_version.value()
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status_resp.status(), 200);
-    let running: Pod = status_resp.json().await.unwrap();
-    assert_eq!(running.phase, PodPhase::Running);
+    let status = patch(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods/web-1/status"),
+        NODE_W1,
+        MERGE,
+        &json!({"metadata": {"resourceVersion": bound_rv.to_string()}, "status": {"phase": "Running"}}),
+    )
+    .await;
+    assert_eq!(status.status(), 200);
+    let running: serde_json::Value = status.json().await.unwrap();
+    assert_eq!(running["status"]["phase"], "Running");
 
-    srv.shutdown();
+    let ev = w.next(Duration::from_secs(5)).await.expect("watch frame");
+    assert_eq!(ev["type"], "MODIFIED");
+    assert_eq!(ev["object"]["status"]["phase"], "Running");
+
+    srv.shutdown().await;
 }
 
-/// Scenario 3 + Multi-Facet Isolation over real `wasmtime` & independent SQLite files:
-/// - Verifies Wasm module has 0 host/WASI imports.
-/// - Verifies `abort()` wipes the `wasmtime::Store` linear memory (eval_count resets)
-///   while `facets/ns-default.sqlite` preserves durable data AND `facets/ns-kube-system.sqlite`
-///   continues serving unaffected!
-/// - Verifies Finalizer deletion converges cleanly to GC (404) across multiple `abort()` faults (P3).
+/// Scenario 3: Wasmtime facet isolation, abort/recover, durable delete intent and
+/// finalizer-gated GC convergence over standard JSON merge patch.
 #[tokio::test]
 async fn e2e_scenario_3_wasmtime_facet_isolation_abort_and_gc_convergence() {
     let dir = TempDir::new().unwrap();
-    let srv = start_server(test_config(&dir)).await.unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
     let base = srv.base_url();
     let http = Client::new();
 
-    // Confirm Wasmtime loaded coracle_wasm.wasm with ZERO host/WASI imports
     {
         let cp = srv.runtime().cp.lock().unwrap();
         assert_eq!(cp.facets().module_import_count(), 0);
     }
-
     for ns in ["default", "kube-system"] {
         assert_eq!(
-            http.post(format!("{base}/api/v1/namespaces"))
-                .header("Authorization", "Bearer admin")
-                .json(&make_namespace(ns))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            post(
+                &http,
+                &format!("{base}/api/v1/namespaces"),
+                ADMIN,
+                &ns_obj(ns)
+            )
+            .await
+            .status(),
             201
         );
     }
     assert_eq!(
-        http.post(format!("{base}/api/v1/nodes"))
-            .header("Authorization", "Bearer node:worker-1")
-            .json(&make_node("worker-1"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        201
-    );
-    assert_eq!(
-        http.put(format!(
-            "{base}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-1"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&json!({ "lease_duration_ms": 60_000 }))
-        .send()
+        post(
+            &http,
+            &format!("{base}/api/v1/nodes"),
+            NODE_W1,
+            &node_obj("worker-1")
+        )
         .await
-        .unwrap()
         .status(),
-        200
-    );
-
-    // Create Pods in TWO distinct namespaces -> two independent SQLite files on disk
-    assert_eq!(
-        http.post(format!("{base}/api/v1/namespaces/default/pods"))
-            .header("Authorization", "Bearer admin")
-            .json(&make_pod(
-                "default",
-                "app-gc",
-                vec!["coracle.io/cleanup"],
-                vec![]
-            ))
-            .send()
-            .await
-            .unwrap()
-            .status(),
         201
     );
     assert_eq!(
-        http.post(format!("{base}/api/v1/namespaces/kube-system/pods"))
-            .header("Authorization", "Bearer admin")
-            .json(&make_pod("kube-system", "sys-pod", vec![], vec![]))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        post(
+            &http,
+            &format!("{base}{LEASES}"),
+            NODE_W1,
+            &lease_obj("kube-node-lease", "worker-1", 60)
+        )
+        .await
+        .status(),
         201
     );
-    assert!(dir.path().join("facets").join("ns-default.sqlite").exists());
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/pods"),
+            ADMIN,
+            &pod_obj("default", "app-gc", &["coracle.io/cleanup"], &[])
+        )
+        .await
+        .status(),
+        201
+    );
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}/api/v1/namespaces/kube-system/pods"),
+            ADMIN,
+            &pod_obj("kube-system", "sys-pod", &[], &[])
+        )
+        .await
+        .status(),
+        201
+    );
     assert!(dir
         .path()
         .join("facets")
         .join("ns-kube-system.sqlite")
         .exists());
 
-    // Schedule both Pods
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.schedule_pending_pods().unwrap();
     }
-
-    // Record volatile eval_count inside ns/default Wasmtime Store BEFORE abort()
     let default_facet = FacetId::Namespace("default".to_owned());
     let eval_before_abort = {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.facets_mut().facet_eval_count(&default_facet).unwrap()
     };
     assert!(eval_before_abort >= 2);
-
-    // Deterministically abort() ns/default Wasmtime sandbox!
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.facets_mut().abort(&default_facet).unwrap();
     }
 
-    // Blast-radius isolation: kube-system facet is STILL alive & readable while default is aborted!
+    // Blast radius: kube-system still served; default returns 503
     assert_eq!(
-        http.get(format!("{base}/api/v1/namespaces/kube-system/pods/sys-pod"))
-            .header("Authorization", "Bearer admin")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/kube-system/pods/sys-pod"),
+            ADMIN
+        )
+        .await
+        .status(),
         200
     );
-
-    // DELETE app-gc succeeds on Parent Supervisor (durable GC intent) even while ns/default is aborted
     assert_eq!(
-        http.delete(format!("{base}/api/v1/namespaces/default/pods/app-gc"))
-            .header("Authorization", "Bearer admin")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/pods/app-gc"),
+            ADMIN
+        )
+        .await
+        .status(),
+        503
     );
 
-    // Recover ns/default -> fresh Wasmtime Store (eval_count resets!) attached to preserved SQLite!
+    // DELETE accepted durably while the facet is aborted (202 + persisted intent)
+    let del = auth(
+        http.delete(format!("{base}/api/v1/namespaces/default/pods/app-gc")),
+        ADMIN,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(del.status(), 202);
+
     let eval_after_recover = {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.facets_mut().recover(&default_facet).unwrap();
@@ -405,41 +362,35 @@ async fn e2e_scenario_3_wasmtime_facet_isolation_abort_and_gc_convergence() {
     };
     assert_eq!(
         eval_after_recover, 1,
-        "fresh Wasmtime Store must start from clean linear memory (eval_count=1 on Stats call)"
+        "fresh Wasmtime Store must start from clean linear memory"
     );
 
-    // Pod still exists with deletionTimestamp set & Finalizer intact (P3 Finalizer Safety)
-    let KubeObject::Pod(terminating) = http
-        .get(format!("{base}/api/v1/namespaces/default/pods/app-gc"))
-        .header("Authorization", "Bearer admin")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
-    else {
-        panic!("expected Pod");
-    };
-    assert!(terminating.meta.deletion_timestamp.is_some());
-    assert_eq!(terminating.meta.finalizers, vec!["coracle.io/cleanup"]);
+    let terminating: serde_json::Value = get(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods/app-gc"),
+        ADMIN,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(terminating["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(
+        terminating["metadata"]["finalizers"],
+        json!(["coracle.io/cleanup"])
+    );
 
-    // Kubelet removes Finalizer
-    let fin_resp = http
-        .patch(format!(
-            "{base}/api/v1/namespaces/default/pods/app-gc/finalizers"
-        ))
-        .header("Authorization", "Bearer node:worker-1")
-        .json(&json!({
-            "remove": "coracle.io/cleanup",
-            "expected_rv": terminating.meta.resource_version.value()
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(fin_resp.status(), 200);
+    // kubelet removes the finalizer with a standard JSON merge patch + RV precondition
+    let fin = patch(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods/app-gc"),
+        NODE_W1,
+        MERGE,
+        &json!({"metadata": {"finalizers": null, "resourceVersion": rv_of(&terminating).to_string()}}),
+    )
+    .await;
+    assert_eq!(fin.status(), 200);
 
-    // Second abort() right before GC completion -> recover -> reconcile -> Pod physically deleted (404)
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.facets_mut().abort(&default_facet).unwrap();
@@ -448,40 +399,40 @@ async fn e2e_scenario_3_wasmtime_facet_isolation_abort_and_gc_convergence() {
         cp.reconcile_facets().unwrap();
         assert!(cp.pending_intents().is_empty());
     }
-
     assert_eq!(
-        http.get(format!("{base}/api/v1/namespaces/default/pods/app-gc"))
-            .header("Authorization", "Bearer admin")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/pods/app-gc"),
+            ADMIN
+        )
+        .await
+        .status(),
         404
     );
 
-    srv.shutdown();
+    srv.shutdown().await;
 }
 
-/// Scenario 4 & Scenario 5 over real HTTP:
-/// - Fail-closed `NodeRestriction` (403 Forbidden on anonymous, cross-node lease, unreferenced secret)
-/// - CAS conflict (409 Conflict) on stale PUT
-/// - Watch history compaction returning 410 Gone
-/// - Kubeconfig generator verification
+/// Scenarios 4 & 5: 401/403 fail-closed, CAS 409 via standard PUT, Watch 410, kubeconfig.
 #[tokio::test]
 async fn e2e_scenario_4_and_5_authz_403_cas_409_watch_410_and_kubeconfig() {
     let dir = TempDir::new().unwrap();
-    let srv = start_server(test_config(&dir)).await.unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
     let base = srv.base_url();
     let http = Client::new();
 
-    // Kubeconfig generator produces valid Kubernetes YAML targeting this server
-    let kc = generate_kubeconfig(&base, "node:worker-1", "coracle-standalone");
-    assert!(kc.contains("apiVersion: v1"));
-    assert!(kc.contains("kind: Config"));
-    assert!(kc.contains(&base));
-    assert!(kc.contains("token: node:worker-1"));
+    let kc: serde_yaml::Value = serde_yaml::from_str(&coracle_local::generate_kubeconfig(
+        &base,
+        NODE_A,
+        "coracle-standalone",
+    ))
+    .unwrap();
+    assert_eq!(
+        kc["clusters"][0]["cluster"]["server"].as_str(),
+        Some(base.as_str())
+    );
+    assert_eq!(kc["users"][0]["user"]["token"].as_str(), Some(NODE_A));
 
-    // Anonymous denied 403 fail-closed
     assert_eq!(
         http.get(format!("{base}/version"))
             .send()
@@ -490,134 +441,386 @@ async fn e2e_scenario_4_and_5_authz_403_cas_409_watch_410_and_kubeconfig() {
             .status(),
         403
     );
+    assert_eq!(
+        get(&http, &format!("{base}/version"), "admin")
+            .await
+            .status(),
+        401
+    );
 
-    // Bootstrap default namespace, node-a, lease, and two secrets
-    http.post(format!("{base}/api/v1/namespaces"))
-        .header("Authorization", "Bearer admin")
-        .json(&make_namespace("default"))
-        .send()
-        .await
-        .unwrap();
-    http.post(format!("{base}/api/v1/nodes"))
-        .header("Authorization", "Bearer node:node-a")
-        .json(&make_node("node-a"))
-        .send()
-        .await
-        .unwrap();
-    http.put(format!(
-        "{base}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/node-a"
-    ))
-    .header("Authorization", "Bearer node:node-a")
-    .json(&json!({ "lease_duration_ms": 60_000 }))
-    .send()
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("default"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/nodes"),
+        NODE_A,
+        &node_obj("node-a"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}{LEASES}"),
+        NODE_A,
+        &lease_obj("kube-node-lease", "node-a", 60),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/secrets"),
+        ADMIN,
+        &secret_obj(
+            "default",
+            "allowed-sec",
+            "token",
+            b"SECRET_VALUE_DO_NOT_LEAK",
+        ),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/secrets"),
+        ADMIN,
+        &secret_obj(
+            "default",
+            "hidden-sec",
+            "token",
+            b"SECRET_VALUE_DO_NOT_LEAK",
+        ),
+    )
+    .await;
+    let created_pod: serde_json::Value = post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods"),
+        ADMIN,
+        &pod_obj("default", "p1", &[], &["allowed-sec"]),
+    )
+    .await
+    .json()
     .await
     .unwrap();
-
-    let mut sec_data = SecretData::new();
-    sec_data.insert("token", b"SECRET_VALUE_DO_NOT_LEAK".to_vec());
-    http.post(format!("{base}/api/v1/namespaces/default/secrets"))
-        .header("Authorization", "Bearer admin")
-        .json(&KubeObject::Secret(Secret {
-            meta: ObjectMeta::new("allowed-sec", Some("default".to_owned())),
-            data: sec_data.clone(),
-        }))
-        .send()
-        .await
-        .unwrap();
-    http.post(format!("{base}/api/v1/namespaces/default/secrets"))
-        .header("Authorization", "Bearer admin")
-        .json(&KubeObject::Secret(Secret {
-            meta: ObjectMeta::new("hidden-sec", Some("default".to_owned())),
-            data: sec_data,
-        }))
-        .send()
-        .await
-        .unwrap();
-
-    let created_pod: KubeObject = http
-        .post(format!("{base}/api/v1/namespaces/default/pods"))
-        .header("Authorization", "Bearer admin")
-        .json(&make_pod("default", "p1", vec![], vec!["allowed-sec"]))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let stale_rv = created_pod.meta().resource_version;
+    let stale_rv = rv_of(&created_pod);
     {
         let mut cp = srv.runtime().cp.lock().unwrap();
         cp.schedule_pending_pods().unwrap();
     }
 
-    // P5: node-a can read allowed-sec (200), denied hidden-sec (403), node-b denied allowed-sec (403)
     assert_eq!(
-        http.get(format!(
-            "{base}/api/v1/namespaces/default/secrets/allowed-sec"
-        ))
-        .header("Authorization", "Bearer node:node-a")
-        .send()
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/secrets/allowed-sec"),
+            NODE_A
+        )
         .await
-        .unwrap()
         .status(),
         200
     );
     assert_eq!(
-        http.get(format!(
-            "{base}/api/v1/namespaces/default/secrets/hidden-sec"
-        ))
-        .header("Authorization", "Bearer node:node-a")
-        .send()
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/secrets/hidden-sec"),
+            NODE_A
+        )
         .await
-        .unwrap()
         .status(),
         403
     );
     assert_eq!(
-        http.get(format!(
-            "{base}/api/v1/namespaces/default/secrets/allowed-sec"
-        ))
-        .header("Authorization", "Bearer node:node-b")
-        .send()
+        get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/secrets/allowed-sec"),
+            NODE_B
+        )
         .await
-        .unwrap()
         .status(),
         403
     );
 
-    // P1: Stale CAS PUT returns HTTP 409 Conflict
-    let cas_conflict = http
-        .put(format!("{base}/api/v1/namespaces/default/pods/p1"))
-        .header("Authorization", "Bearer admin")
-        .json(&json!({
-            "object": created_pod,
-            "expected_rv": stale_rv.value()
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cas_conflict.status(), 409);
+    // P1: standard PUT with a stale metadata.resourceVersion -> 409
+    let mut stale = created_pod.clone();
+    stale["metadata"]["labels"] = json!({"x": "y"});
+    let cas = put(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods/p1"),
+        ADMIN,
+        &stale,
+    )
+    .await;
+    assert_eq!(cas.status(), 409);
+    let body: serde_json::Value = cas.json().await.unwrap();
+    assert_eq!(body["kind"], "Status");
+    assert_eq!(body["code"], 409);
+    assert_eq!(body["reason"], "Conflict");
 
-    // P2: Compact watch history -> stale watch cursor returns HTTP 410 Gone
-    let compact_rv = {
+    // P2: compaction -> stale cursor 410 Gone with a standard Status body
+    {
         let mut cp = srv.runtime().cp.lock().unwrap();
-        let cur = ResourceVersion::new(stale_rv.value() + 1);
-        cp.compact_watch_history(cur).unwrap();
-        cur
-    };
-    let gone = http
-        .get(format!(
-            "{base}/api/v1/namespaces/default/pods?watch=true&resourceVersion={}",
-            stale_rv.value()
-        ))
-        .header("Authorization", "Bearer admin")
-        .send()
+        cp.compact_watch_history(ResourceVersion::new(stale_rv + 1))
+            .unwrap();
+    }
+    let gone = get(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods?watch=true&resourceVersion={stale_rv}"),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(gone.status(), 410);
+    let body: serde_json::Value = gone.json().await.unwrap();
+    assert_eq!(body["code"], 410);
+    assert_eq!(body["reason"], "Expired");
+
+    srv.shutdown().await;
+}
+
+/// LIST returns a standard `<Kind>List` with a string `metadata.resourceVersion`, every
+/// LIST route (not only Pods) honours `?watch=true`, and the all-namespace routes exist.
+#[tokio::test]
+async fn e2e_list_dto_all_namespace_routes_and_watch_on_every_kind() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("a"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("b"),
+    )
+    .await;
+    for ns in ["a", "b"] {
+        let svc = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "svc", "namespace": ns},
+                         "spec": {"clusterIP": "10.0.0.1", "ports": [{"port": 80}]}});
+        assert_eq!(
+            post(
+                &http,
+                &format!("{base}/api/v1/namespaces/{ns}/services"),
+                ADMIN,
+                &svc
+            )
+            .await
+            .status(),
+            201
+        );
+    }
+    let list: serde_json::Value = get(&http, &format!("{base}/api/v1/services"), ADMIN)
+        .await
+        .json()
         .await
         .unwrap();
-    assert_eq!(gone.status(), 410);
-    let body: Value = gone.json().await.unwrap();
-    assert_eq!(body["status_code"], 410);
-    assert!(compact_rv.value() > stale_rv.value());
+    assert_eq!(list["kind"], "ServiceList");
+    assert_eq!(list["apiVersion"], "v1");
+    assert!(list["metadata"]["resourceVersion"].is_string());
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["items"][0]["kind"], "Service");
+    // node may list services cluster-wide (kubelet service cache)
+    assert_eq!(
+        get(&http, &format!("{base}/api/v1/services"), NODE_W1)
+            .await
+            .status(),
+        200
+    );
+    let pods: serde_json::Value = get(&http, &format!("{base}/api/v1/pods"), ADMIN)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pods["kind"], "PodList");
 
-    srv.shutdown();
+    let list_rv = rv_of(&list);
+    for (path, body) in [
+        ("/api/v1/nodes", node_obj("n1")),
+        (
+            "/api/v1/namespaces/a/configmaps",
+            cm_obj("a", "cm", &[("k", "v")], &[]),
+        ),
+    ] {
+        let resp = get(
+            &http,
+            &format!("{base}{path}?watch=true&resourceVersion={list_rv}"),
+            ADMIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let mut w = WatchReader::new(resp);
+        assert_eq!(
+            post(&http, &format!("{base}{path}"), ADMIN, &body)
+                .await
+                .status(),
+            201
+        );
+        let ev = w.next(Duration::from_secs(5)).await.expect("watch frame");
+        assert_eq!(ev["type"], "ADDED", "{path}: {ev}");
+    }
+
+    srv.shutdown().await;
+}
+
+/// Watch without resourceVersion starts with synthetic ADDED for current state; a label
+/// selector reports leaving the set as DELETED and entering it as ADDED; bookmarks are
+/// RV-only frames.
+#[tokio::test]
+async fn e2e_watch_selector_transitions_and_initial_state() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("app"),
+    )
+    .await;
+    let cm: serde_json::Value = post(
+        &http,
+        &format!("{base}/api/v1/namespaces/app/configmaps"),
+        ADMIN,
+        &cm_obj("app", "c1", &[], &[("tier", "web")]),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+
+    let resp = get(
+        &http,
+        &format!("{base}/api/v1/namespaces/app/configmaps?watch=true&labelSelector=tier%3Dweb"),
+        ADMIN,
+    )
+    .await;
+    let mut w = WatchReader::new(resp);
+    let ev = w.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ev["type"], "ADDED");
+    assert_eq!(rv_of(&ev["object"]), rv_of(&cm));
+
+    // Leave the selected set -> DELETED
+    let left = patch(
+        &http,
+        &format!("{base}/api/v1/namespaces/app/configmaps/c1"),
+        ADMIN,
+        MERGE,
+        &json!({"metadata": {"labels": {"tier": "db"}}}),
+    )
+    .await;
+    assert_eq!(left.status(), 200);
+    let ev = w.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ev["type"], "DELETED", "{ev}");
+    // Re-enter -> ADDED
+    patch(
+        &http,
+        &format!("{base}/api/v1/namespaces/app/configmaps/c1"),
+        ADMIN,
+        STRATEGIC,
+        &json!({"metadata": {"labels": {"tier": "web"}}}),
+    )
+    .await;
+    let ev = w.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ev["type"], "ADDED", "{ev}");
+    // Modify while inside -> MODIFIED
+    patch(
+        &http,
+        &format!("{base}/api/v1/namespaces/app/configmaps/c1"),
+        ADMIN,
+        JSONPATCH,
+        &json!([{"op": "add", "path": "/data/k", "value": "v"}]),
+    )
+    .await;
+    let ev = w.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ev["type"], "MODIFIED", "{ev}");
+    assert_eq!(ev["object"]["data"]["k"], "v");
+
+    // Bookmark frames from history replay carry only kind + RV
+    let resp = get(&http, &format!("{base}/api/v1/namespaces/app/configmaps?watch=true&resourceVersion={}&allowWatchBookmarks=true", rv_of(&cm)), ADMIN).await;
+    let mut w = WatchReader::new(resp);
+    let mut saw_bookmark = false;
+    while let Some(ev) = w.next(Duration::from_secs(2)).await {
+        if ev["type"] == "BOOKMARK" {
+            saw_bookmark = true;
+            assert!(ev["object"]["metadata"]["resourceVersion"].is_string());
+            assert!(ev["object"].get("data").is_none());
+            break;
+        }
+    }
+    assert!(saw_bookmark);
+
+    srv.shutdown().await;
+}
+
+/// Background controllers (real wall clock) schedule Pods without any test-side core calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_background_controllers_schedule_with_system_clock() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.clock = coracle_local::ClockMode::System;
+    cfg.controller_interval = Some(Duration::from_millis(50));
+    let srv = start_server(cfg).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("default"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/nodes"),
+        NODE_W1,
+        &node_obj("worker-1"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}{LEASES}"),
+        NODE_W1,
+        &lease_obj("kube-node-lease", "worker-1", 40),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/pods"),
+        ADMIN,
+        &pod_obj("default", "auto", &[], &[]),
+    )
+    .await;
+
+    let mut bound = None;
+    for _ in 0..100 {
+        let pod: serde_json::Value = get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/pods/auto"),
+            ADMIN,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        if let Some(n) = pod["spec"]["nodeName"].as_str() {
+            bound = Some(n.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(bound.as_deref(), Some("worker-1"));
+    // Lease renewTime is stamped from the real clock, not t=0
+    let lease: serde_json::Value = get(&http, &format!("{base}{LEASES}/worker-1"), NODE_W1)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(lease["spec"]["renewTime"].as_str().unwrap() > "2020");
+    srv.shutdown().await;
 }

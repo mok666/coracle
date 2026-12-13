@@ -158,10 +158,12 @@ fn bdd_scenario_2_pod_schedule_watch_and_running_convergence() {
         )
         .unwrap();
 
+    // Binding moves the Pod INTO the `spec.nodeName=worker-1` selection, so a
+    // selector-filtered Watch delivers it as ADDED (Kubernetes watch-cache semantics).
     let bound_pod_ev = watch_batch
         .events
         .iter()
-        .find(|e| e.kind == WatchEventKind::Modified)
+        .find(|e| e.kind == WatchEventKind::Added)
         .expect("kubelet must receive scheduled Pod event");
     let Some(KubeObject::Pod(bound_pod)) = &bound_pod_ev.object else {
         panic!("expected Pod object in watch event");
@@ -453,10 +455,11 @@ fn bdd_scenario_5_cas_conflict_watch_resume_and_410_gone() {
             },
         )
         .unwrap();
+    // rv2 adds `env=prod`: the Pod enters the label selection -> ADDED.
     assert!(batch
         .events
         .iter()
-        .any(|e| e.kind == WatchEventKind::Modified && e.resource_version == rv2));
+        .any(|e| e.kind == WatchEventKind::Added && e.resource_version == rv2));
     assert!(batch
         .events
         .iter()
