@@ -1,4 +1,4 @@
-//! Bearer-token authentication for Adapter 2 (`AuthnPort`).
+//! Bearer-token authentication shared by both adapters (`AuthnPort`).
 //!
 //! Tokens are configured explicitly (Kubernetes static token file format:
 //! `token,user,uid,"group1,group2"`). There are **no built-in credentials**: the

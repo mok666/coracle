@@ -1,45 +1,24 @@
+//! Adapter 2 Watch bus: the shared bounded history (`coracle_api::BoundedWatchHistory`)
+//! plus live `tokio::sync::broadcast` fan-out for chunked HTTP Watch streams (P2).
+
+use coracle_api::BoundedWatchHistory;
 use coracle_ports::{ApiError, ResourceVersion, WatchBusPort, WatchEvent};
-use std::collections::VecDeque;
 use tokio::sync::broadcast;
 
-/// Default number of committed events retained for Watch resume.
-pub const DEFAULT_WATCH_HISTORY_LIMIT: usize = 10_000;
+pub use coracle_api::watch_history::{
+    DEFAULT_WATCH_HISTORY_BYTE_LIMIT, DEFAULT_WATCH_HISTORY_LIMIT,
+};
+
 /// Default live fan-out buffer per subscriber before `Lagged` is reported.
 pub const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 1024;
-/// Default upper bound on the (estimated) bytes retained in the Watch history.
-pub const DEFAULT_WATCH_HISTORY_BYTE_LIMIT: usize = 64 * 1024 * 1024;
-
-/// Approximate retained size of one event: its serialized object and previous object.
-fn event_bytes(ev: &WatchEvent) -> usize {
-    let size = |o: &Option<coracle_ports::KubeObject>| {
-        o.as_ref()
-            .and_then(|o| serde_json::to_vec(o).ok())
-            .map_or(0, |v| v.len())
-    };
-    size(&ev.object)
-        .saturating_add(size(&ev.prev_object))
-        .saturating_add(64)
-}
 
 /// Causal Watch event log with a bounded retention window and compaction horizon
 /// (`410 Gone`), plus live `tokio::sync::broadcast` fan-out for chunked HTTP Watch
-/// streams (Invariant P2).
-///
-/// - History is bounded by event count (`history_limit`) **and** retained bytes
-///   (`history_byte_limit`): once either is exceeded the oldest events are compacted and
-///   `compacted_rv` advances (resumers below it get `410 Gone` and re-LIST), so memory
-///   stays bounded even for large objects with no subscriber at all.
-/// - After a process restart the history is empty; `set_floor` raises the horizon to the
-///   persisted global RV so that pre-restart cursors receive `410 Gone` instead of a
-///   silently incomplete stream.
+/// streams (Invariant P2). Retention semantics live in [`BoundedWatchHistory`], which
+/// Adapter 1 shares unchanged.
 #[derive(Debug)]
 pub struct BroadcastWatchBus {
-    /// Retained events with their estimated size.
-    events: VecDeque<(WatchEvent, usize)>,
-    retained_bytes: usize,
-    compacted_rv: ResourceVersion,
-    history_limit: usize,
-    history_byte_limit: usize,
+    history: BoundedWatchHistory,
     tx: broadcast::Sender<WatchEvent>,
 }
 
@@ -71,11 +50,7 @@ impl BroadcastWatchBus {
     ) -> Self {
         let (tx, _) = broadcast::channel(broadcast_capacity.max(1));
         Self {
-            events: VecDeque::new(),
-            retained_bytes: 0,
-            compacted_rv: ResourceVersion::ZERO,
-            history_limit: history_limit.max(1),
-            history_byte_limit: history_byte_limit.max(1),
+            history: BoundedWatchHistory::new(history_limit, history_byte_limit),
             tx,
         }
     }
@@ -83,26 +58,12 @@ impl BroadcastWatchBus {
     /// Estimated bytes currently retained for resume.
     #[must_use]
     pub const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
-    }
-
-    fn compact_oldest(&mut self) {
-        if let Some((dropped, bytes)) = self.events.pop_front() {
-            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
-            if dropped.resource_version > self.compacted_rv {
-                self.compacted_rv = dropped.resource_version;
-            }
-        }
+        self.history.retained_bytes()
     }
 
     /// Raises the compaction horizon (e.g. to the persisted RV at startup).
     pub fn set_floor(&mut self, rv: ResourceVersion) {
-        if rv > self.compacted_rv {
-            self.compacted_rv = rv;
-        }
-        let floor = self.compacted_rv;
-        self.events.retain(|(e, _)| e.resource_version > floor);
-        self.retained_bytes = self.events.iter().map(|(_, b)| *b).sum();
+        self.history.set_floor(rv);
     }
 
     /// Subscribes to live Watch events published after this point.
@@ -120,7 +81,7 @@ impl BroadcastWatchBus {
     /// Number of events currently retained for resume.
     #[must_use]
     pub fn retained_len(&self) -> usize {
-        self.events.len()
+        self.history.retained_len()
     }
 }
 
@@ -132,14 +93,7 @@ impl Default for BroadcastWatchBus {
 
 impl WatchBusPort for BroadcastWatchBus {
     fn publish(&mut self, event: WatchEvent) -> Result<(), ApiError> {
-        let bytes = event_bytes(&event);
-        self.events.push_back((event.clone(), bytes));
-        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
-        while self.events.len() > self.history_limit
-            || (self.retained_bytes > self.history_byte_limit && self.events.len() > 1)
-        {
-            self.compact_oldest();
-        }
+        self.history.push(event.clone());
         let _ = self.tx.send(event);
         Ok(())
     }
@@ -150,22 +104,11 @@ impl WatchBusPort for BroadcastWatchBus {
     }
 
     fn compacted_rv(&self) -> ResourceVersion {
-        self.compacted_rv
+        self.history.compacted_rv()
     }
 
     fn events_since(&self, from_rv: ResourceVersion) -> Result<Vec<WatchEvent>, ApiError> {
-        if from_rv < self.compacted_rv {
-            return Err(ApiError::Gone {
-                compacted_rv: self.compacted_rv,
-                requested_rv: from_rv,
-            });
-        }
-        Ok(self
-            .events
-            .iter()
-            .filter(|(e, _)| e.resource_version > from_rv)
-            .map(|(e, _)| e.clone())
-            .collect())
+        self.history.events_since(from_rv)
     }
 }
 

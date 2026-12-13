@@ -1,4 +1,4 @@
-//! Kubernetes wire-format boundary for Adapter 2.
+//! Kubernetes wire-format boundary shared by both adapters.
 //!
 //! The functional core stores the typed, externally tagged `KubeObject` envelope.
 //! Kubernetes clients (`kubelet`, `kubectl`, `client-go`) speak the standard REST
