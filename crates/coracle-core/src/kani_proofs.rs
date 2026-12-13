@@ -11,7 +11,7 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::{parse_pair_borrowed, visit_selector_clauses};
+use crate::selector::{parse_pair_borrowed, visit_selector_clauses, FieldSelector, LabelSelector};
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -161,37 +161,28 @@ fn proof_p6_selectors_panic_free() {
     }
 }
 
-/// Symbolic token alphabet for the selector harness: every selector operator byte and
-/// separator (`==` and `!=` arise from two tokens), ASCII whitespace, an ASCII identifier
-/// byte and 2-byte / 3-byte UTF-8 scalars (so multi-byte boundaries next to `,` / `=` /
-/// `!=` are explored).
-const SELECTOR_TOKENS: [&str; 7] = ["a", ",", "=", "!", " ", "\u{e9}", "\u{65e5}"];
-/// Tokens concatenated per input. Three already reach multi-clause inputs (`a,a`), every
-/// operator form (`a=a`, `a==`, `a!=`) and multi-byte scalars adjacent to separators
-/// (`\u{65e5}=a`), while keeping the CBMC formula small enough for the per-PR CI gate
-/// (four tokens did not finish within the 15-minute job budget).
+/// Symbolic token alphabet for the selector visitor harness: every selector operator byte
+/// and separator (`==` and `!=` arise from two tokens), ASCII whitespace, an ASCII
+/// identifier byte, 2-byte / 3-byte UTF-8 scalars (so multi-byte boundaries next to `,` /
+/// `=` / `!=` are explored) and the clause prefix `a=,`, which lets three tokens reach a
+/// well-formed *two-clause* input (`a=,` `a` `=` → `a=,a=`).
+const SELECTOR_TOKENS: [&str; 8] = ["a", ",", "=", "!", " ", "\u{e9}", "\u{65e5}", "a=,"];
+/// Tokens concatenated per input: enough for two accepted clauses, every operator form
+/// (`a=a`, `a==`, `a!=`) and multi-byte scalars adjacent to separators, while keeping the
+/// CBMC formula small enough for the per-PR CI gate (four single-byte-class tokens did not
+/// finish within the 15-minute job budget).
 const SELECTOR_TOKEN_COUNT: usize = 3;
-/// Longest token in bytes (the 3-byte UTF-8 scalar).
+/// Longest token in bytes (the 3-byte UTF-8 scalar and `a=,`).
 const SELECTOR_TOKEN_MAX_BYTES: usize = 3;
 
-/// P6: The selector clause visitor behind the public `FieldSelector::parse` /
-/// `LabelSelector::parse` (the entry points reached from untrusted `fieldSelector` /
-/// `labelSelector` query strings) is panic-free on every concatenation of
-/// [`SELECTOR_TOKEN_COUNT`] symbolic tokens — multi-clause inputs, every operator form,
-/// whitespace trimming, empty clauses, missing operators and multi-byte UTF-8 adjacent to
-/// separators — and every accepted clause has a non-empty key whose slices lie inside the
-/// input. The public parsers add only `to_owned` + `push` on top of this visitor.
-#[kani::proof]
-#[kani::unwind(11)]
-#[kani::solver(cadical)]
-fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
-    let mut buf = [0u8; SELECTOR_TOKEN_COUNT * SELECTOR_TOKEN_MAX_BYTES];
+/// Concatenates `N` symbolic tokens of `alphabet` into `buf`, returning the used length.
+fn symbolic_selector_input<const N: usize>(alphabet: &[&str], buf: &mut [u8]) -> usize {
     let mut len = 0usize;
     let mut t = 0usize;
-    while t < SELECTOR_TOKEN_COUNT {
+    while t < N {
         let choice: usize = kani::any();
-        kani::assume(choice < SELECTOR_TOKENS.len());
-        let tok = SELECTOR_TOKENS[choice].as_bytes();
+        kani::assume(choice < alphabet.len());
+        let tok = alphabet[choice].as_bytes();
         let mut j = 0usize;
         while j < tok.len() {
             buf[len] = tok[j];
@@ -200,6 +191,22 @@ fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
         }
         t += 1;
     }
+    len
+}
+
+/// P6: The selector clause visitor behind the public `FieldSelector::parse` /
+/// `LabelSelector::parse` (the entry points reached from untrusted `fieldSelector` /
+/// `labelSelector` query strings) is panic-free on every concatenation of
+/// [`SELECTOR_TOKEN_COUNT`] symbolic tokens — multi-clause inputs, every operator form,
+/// whitespace trimming, empty clauses, missing operators and multi-byte UTF-8 adjacent to
+/// separators — and every accepted clause has a non-empty key whose slices lie inside the
+/// input. `kani::cover!` shows that two accepted clauses are actually reached.
+#[kani::proof]
+#[kani::unwind(11)]
+#[kani::solver(cadical)]
+fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
+    let mut buf = [0u8; SELECTOR_TOKEN_COUNT * SELECTOR_TOKEN_MAX_BYTES];
+    let len = symbolic_selector_input::<SELECTOR_TOKEN_COUNT>(&SELECTOR_TOKENS, &mut buf);
     let Ok(input) = core::str::from_utf8(&buf[..len]) else {
         unreachable!("concatenation of UTF-8 tokens is UTF-8");
     };
@@ -214,6 +221,41 @@ fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
         clauses += 1;
     });
     assert!(clauses <= SELECTOR_TOKEN_COUNT);
+    kani::cover!(clauses == 2, "a second clause is visited");
+}
+
+/// Clause-level tokens for the public-parser harness: each is a whole clause or clause
+/// fragment, so two tokens already form multi-clause selectors (`a=,a=`, `a=,a!=b`),
+/// negations, empty clauses, whitespace and a multi-byte key.
+const PUBLIC_SELECTOR_TOKENS: [&str; 6] = ["a=,", "a=", "a!=b", ",", "\u{e9}=", " "];
+
+/// P6: The public `FieldSelector::parse` and `LabelSelector::parse` — including the
+/// requirement construction (`to_owned`) and storage (`Vec::push`) on top of the visitor —
+/// are panic-free on every two-token clause-level input, every stored requirement has a
+/// non-empty field / key, and a two-requirement result is reached (`kani::cover!`).
+#[kani::proof]
+#[kani::unwind(9)]
+#[kani::solver(cadical)]
+fn proof_p6_public_selector_parsers_panic_free() {
+    let mut buf = [0u8; 8];
+    let len = symbolic_selector_input::<2>(&PUBLIC_SELECTOR_TOKENS, &mut buf);
+    let Ok(input) = core::str::from_utf8(&buf[..len]) else {
+        unreachable!("concatenation of UTF-8 tokens is UTF-8");
+    };
+    if let Ok(fs) = FieldSelector::parse(input) {
+        assert!(fs.requirements.len() <= 2);
+        for r in &fs.requirements {
+            assert!(!r.field.is_empty());
+        }
+        kani::cover!(fs.requirements.len() == 2, "two field requirements");
+    }
+    if let Ok(ls) = LabelSelector::parse(input) {
+        assert!(ls.requirements.len() <= 2);
+        for r in &ls.requirements {
+            assert!(!r.key.is_empty());
+        }
+        kani::cover!(ls.requirements.len() == 2, "two label requirements");
+    }
 }
 
 /// P6: Non-interference proof — `SecretData` Debug/Display output is completely

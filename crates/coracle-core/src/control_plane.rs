@@ -25,6 +25,28 @@ fn creation_rv_of_uid(uid: &str) -> Option<u64> {
     uid.strip_prefix("uid-")?.parse::<u64>().ok()
 }
 
+/// Rejects a Lease whose expiry (`renewTime + leaseDurationSeconds`) cannot be computed,
+/// *before* it is stored: a stored overflowing Lease would otherwise make every later
+/// expiry check fail (P4, P6). Untrusted input, so this is a 422, not an internal error.
+fn validate_lease_expiry(lease: &Lease) -> Result<(), ApiError> {
+    compute_lease_expiry(lease.renew_time_ms, lease.lease_duration_ms)
+        .map(|_| ())
+        .map_err(|_| ApiError::Invalid {
+            reason: "spec.renewTime + spec.leaseDurationSeconds overflows".to_owned(),
+        })
+}
+
+/// Only the Node itself (or a cluster admin) can make its heartbeat mark the Node
+/// `Ready`: a principal merely delegated Lease update/patch rights must not flip a Node
+/// it has no authority over (P4, P5).
+fn heartbeat_may_mark_ready(caller: &CallerIdentity, node_name: &str) -> bool {
+    match caller {
+        CallerIdentity::ClusterAdmin => true,
+        CallerIdentity::Node(n) => n == node_name,
+        _ => false,
+    }
+}
+
 /// Whether a durable intent recorded for `intent_uid` (at `target_rv`) targets the
 /// object incarnation `actual_uid` (Invariant P3 identity check).
 ///
@@ -227,6 +249,9 @@ where
         )?;
 
         let key = obj.key();
+        if let KubeObject::Lease(lease) = &obj {
+            validate_lease_expiry(lease)?;
+        }
         if let Some(ns) = obj.meta().namespace.clone() {
             self.ensure_namespace_not_terminating(&ns)?;
         }
@@ -264,7 +289,8 @@ where
         // left unschedulable until the next renewal (P4).
         if let KubeObject::Lease(lease) = &obj {
             if lease.meta.namespace.as_deref() == Some(NODE_LEASE_NAMESPACE)
-                && is_lease_valid(self.clock.now_millis(), lease)?
+                && heartbeat_may_mark_ready(caller, &lease.meta.name)
+                && is_lease_valid(self.clock.now_millis(), lease).unwrap_or(false)
             {
                 self.mark_node_ready(&lease.meta.name)?;
             }
@@ -432,6 +458,9 @@ where
         })?;
 
         check_cas(expected_rv, current.meta().resource_version)?;
+        if let KubeObject::Lease(lease) = &obj {
+            validate_lease_expiry(lease)?;
+        }
 
         let next_rv = self.store.allocate_rv()?;
         obj.meta_mut().uid = current.meta().uid.clone();
@@ -1018,7 +1047,9 @@ where
             prev_object: prev_lease,
         })?;
 
-        self.mark_node_ready(node_name)?;
+        if heartbeat_may_mark_ready(caller, node_name) {
+            self.mark_node_ready(node_name)?;
+        }
         Ok(lease)
     }
 
@@ -1098,7 +1129,9 @@ where
             prev_object: Some(current),
         })?;
         let node_name = lease.meta.name.clone();
-        self.mark_node_ready(&node_name)?;
+        if heartbeat_may_mark_ready(caller, &node_name) {
+            self.mark_node_ready(&node_name)?;
+        }
         Ok(lease)
     }
 
@@ -1145,7 +1178,9 @@ where
             let lease_key =
                 ResourceKey::namespaced(ResourceKind::Lease, "kube-node-lease", &node.meta.name);
             let valid = match self.store.get(&lease_key)? {
-                Some(KubeObject::Lease(lease)) => is_lease_valid(now, &lease)?,
+                // An expiry that cannot be computed is treated as expired (fail-closed)
+                // instead of aborting the scan for every other Node (P4, P6).
+                Some(KubeObject::Lease(lease)) => is_lease_valid(now, &lease).unwrap_or(false),
                 _ => false,
             };
             if !valid {
@@ -1185,7 +1220,9 @@ where
         let lease_key =
             ResourceKey::namespaced(ResourceKind::Lease, NODE_LEASE_NAMESPACE, node_name);
         match self.store.get(&lease_key)? {
-            Some(KubeObject::Lease(lease)) => is_lease_valid(self.clock.now_millis(), &lease),
+            Some(KubeObject::Lease(lease)) => {
+                Ok(is_lease_valid(self.clock.now_millis(), &lease).unwrap_or(false))
+            }
             _ => Ok(false),
         }
     }
