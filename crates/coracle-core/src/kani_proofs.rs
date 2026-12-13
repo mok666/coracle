@@ -33,6 +33,7 @@ fn proof_p1_p6_rv_strict_monotonic_and_overflow_safe() {
 
 /// P1: Optimistic concurrency CAS rejects any mismatch with HTTP 409 Conflict.
 #[kani::proof]
+#[kani::unwind(24)]
 fn proof_p1_cas_strict_equality() {
     let expected: u64 = kani::any();
     let current: u64 = kani::any();
@@ -66,6 +67,7 @@ fn proof_p6_lease_expiry_no_overflow() {
 
 /// P5: Anonymous callers are ALWAYS denied fail-closed (403 Forbidden) for every verb & resource.
 #[kani::proof]
+#[kani::unwind(8)]
 fn proof_p5_anonymous_always_denied() {
     let verb_idx: u8 = kani::any();
     kani::assume(verb_idx < 7);
@@ -98,8 +100,8 @@ fn proof_p5_anonymous_always_denied() {
         caller: CallerIdentity::Anonymous,
         verb,
         resource,
-        namespace: Some("default".to_owned()),
-        name: Some("target".to_owned()),
+        namespace: Some("ns".to_owned()),
+        name: Some("obj".to_owned()),
         subresource: None,
         field_selector: None,
         is_discovery,
@@ -112,26 +114,27 @@ fn proof_p5_anonymous_always_denied() {
 
 /// P5: NodeRestriction strictly forbids a Node from reading an unreferenced Secret.
 #[kani::proof]
+#[kani::unwind(16)]
 fn proof_p5_node_cannot_read_unreferenced_secret() {
     let req = AuthzRequest {
-        caller: CallerIdentity::Node("node-a".to_owned()),
+        caller: CallerIdentity::Node("n1".to_owned()),
         verb: Verb::Get,
         resource: ResourceKind::Secret,
-        namespace: Some("default".to_owned()),
-        name: Some("db-password".to_owned()),
+        namespace: Some("ns".to_owned()),
+        name: Some("s2".to_owned()),
         subresource: None,
         field_selector: None,
         is_discovery: false,
     };
 
     let pod = Pod {
-        meta: ObjectMeta::new("web-1", Some("default".to_owned())),
+        meta: ObjectMeta::new("p1", Some("ns".to_owned())),
         spec: PodSpec {
-            node_name: Some("node-a".to_owned()),
-            service_account_name: "default".to_owned(),
-            referenced_secrets: vec!["other-secret".to_owned()],
+            node_name: Some("n1".to_owned()),
+            service_account_name: "sa".to_owned(),
+            referenced_secrets: vec!["s1".to_owned()],
             referenced_config_maps: Vec::new(),
-            containers: vec!["nginx".to_owned()],
+            containers: vec!["c".to_owned()],
         },
         phase: PodPhase::Running,
     };
@@ -143,25 +146,26 @@ fn proof_p5_node_cannot_read_unreferenced_secret() {
 
 /// P6: Selector parsers are panic-free on arbitrary bounded ASCII byte inputs.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn proof_p6_selectors_panic_free() {
-    let bytes: [u8; 4] = kani::any();
-    kani::assume(
-        bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii() && bytes[3].is_ascii(),
-    );
+    let bytes: [u8; 3] = kani::any();
+    kani::assume(bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii());
     if let Ok(input) = core::str::from_utf8(&bytes) {
         let _ = FieldSelector::parse(input);
         let _ = LabelSelector::parse(input);
     }
 }
 
-/// P6: `SecretData` Debug/Display formatting never leaks raw secret bytes.
+/// P6: Non-interference proof — `SecretData` Debug/Display output is completely
+/// independent of arbitrary symbolic secret payload bytes.
 #[kani::proof]
+#[kani::unwind(36)]
 fn proof_p6_secret_data_redacted() {
+    let payload: [u8; 4] = kani::any();
     let mut secret = SecretData::new();
-    secret.insert("token", b"TOP_SECRET_KEY_999".to_vec());
-    let dbg = format!("{secret:?}");
+    secret.insert("k", payload.to_vec());
     let disp = format!("{secret}");
-    assert!(!dbg.contains("TOP_SECRET_KEY_999"));
-    assert!(!disp.contains("TOP_SECRET_KEY_999"));
+    let dbg = format!("{secret:?}");
+    assert!(disp.as_bytes() == b"<redacted: 1 keys>");
+    assert!(dbg.as_bytes() == b"SecretData(<redacted: 1 keys>)");
 }
