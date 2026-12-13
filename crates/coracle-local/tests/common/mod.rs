@@ -2,7 +2,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coracle_local::{ClockMode, StandaloneConfig, StaticTokenAuthenticator};
-use coracle_ports::CallerIdentity;
+use coracle_ports::{CallerIdentity, RbacRule, ResourceKind, RoleBinding, Verb};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -13,6 +13,46 @@ pub const NODE_W1: &str = "test-node-worker-1-token-0123456789";
 pub const NODE_A: &str = "test-node-node-a-token-0123456789ab";
 pub const NODE_B: &str = "test-node-node-b-token-0123456789ab";
 pub const USER_RO: &str = "test-user-readonly-token-0123456789";
+/// RBAC users holding exactly one verb on ConfigMaps in `default`.
+pub const USER_PATCH: &str = "test-user-patch-only-token-0123456789";
+pub const USER_UPDATE: &str = "test-user-update-only-token-012345678";
+pub const USER_WATCH: &str = "test-user-watch-only-token-0123456789";
+/// RBAC user with `get` + `update` (but no `patch`) on ConfigMaps in `default`.
+pub const USER_GET_UPDATE: &str = "test-user-get-update-token-012345678";
+
+fn user(name: &str) -> CallerIdentity {
+    CallerIdentity::User {
+        username: name.to_owned(),
+        groups: Vec::new(),
+    }
+}
+
+/// Role bindings for the single-verb RBAC users above.
+pub fn single_verb_bindings() -> Vec<RoleBinding> {
+    let rule = |verbs: Vec<Verb>| RbacRule {
+        verbs,
+        resources: vec![ResourceKind::ConfigMap],
+        namespaces: Some(vec!["default".to_owned()]),
+    };
+    vec![
+        RoleBinding {
+            subject: user("patcher"),
+            rules: vec![rule(vec![Verb::Patch])],
+        },
+        RoleBinding {
+            subject: user("updater"),
+            rules: vec![rule(vec![Verb::Update])],
+        },
+        RoleBinding {
+            subject: user("watcher"),
+            rules: vec![rule(vec![Verb::Watch])],
+        },
+        RoleBinding {
+            subject: user("get-updater"),
+            rules: vec![rule(vec![Verb::Get, Verb::Update])],
+        },
+    ]
+}
 
 pub fn authenticator() -> StaticTokenAuthenticator {
     StaticTokenAuthenticator::new(vec![
@@ -30,6 +70,10 @@ pub fn authenticator() -> StaticTokenAuthenticator {
                 groups: Vec::new(),
             },
         ),
+        (USER_PATCH.to_owned(), user("patcher")),
+        (USER_UPDATE.to_owned(), user("updater")),
+        (USER_WATCH.to_owned(), user("watcher")),
+        (USER_GET_UPDATE.to_owned(), user("get-updater")),
     ])
     .unwrap()
 }

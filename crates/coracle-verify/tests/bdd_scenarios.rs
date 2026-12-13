@@ -8,9 +8,9 @@ use coracle_core::{
     SimulatedFacetSupervisor,
 };
 use coracle_ports::{
-    CallerIdentity, FacetId, FacetSupervisorPort, KubeObject, Namespace, Node, ObjectMeta, Pod,
-    PodPhase, PodSpec, RbacRule, ResourceKey, ResourceKind, ResourceVersion, RoleBinding, Secret,
-    SecretData, StateStorePort, Verb, WatchEventKind, WatchOptions,
+    CallerIdentity, FacetId, FacetIntent, FacetSupervisorPort, KubeObject, Namespace, Node,
+    ObjectMeta, Pod, PodPhase, PodSpec, RbacRule, ResourceKey, ResourceKind, ResourceVersion,
+    RoleBinding, Secret, SecretData, StateStorePort, Verb, WatchEventKind, WatchOptions,
 };
 
 type TestControlPlane =
@@ -52,6 +52,7 @@ fn make_pod(ns: &str, name: &str, finalizers: Vec<&str>, secrets: Vec<&str>) -> 
             referenced_secrets: secrets.into_iter().map(str::to_owned).collect(),
             referenced_config_maps: Vec::new(),
             containers: vec!["app".to_owned()],
+            wire_spec_json: String::new(),
         },
         phase: PodPhase::Pending,
     })
@@ -216,8 +217,13 @@ fn bdd_scenario_3_finalizer_and_non_atomic_facet_abort_gc_convergence() {
 
     // Recover Child Facet and run idempotent reconciler -> marks DeletionTimestamp on preserved SQLite
     cp.facets_mut().recover(&default_facet).unwrap();
-    let applied = cp.reconcile_facets().unwrap();
-    assert!(applied >= 1);
+    cp.reconcile_facets().unwrap();
+    // P3: MarkDeleting stays durably queued while Finalizers remain (it is only retired
+    // by physical deletion), so a crash at any later point can never strand the Pod.
+    assert!(cp
+        .pending_intents()
+        .iter()
+        .any(|i| matches!(i, FacetIntent::MarkDeleting { name, .. } if name == "app-1")));
 
     // Pod must STILL exist because Finalizer is still present (P3 Finalizer Safety)
     let KubeObject::Pod(terminating) = cp

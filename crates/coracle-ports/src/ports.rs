@@ -84,6 +84,14 @@ pub enum FacetIntent {
         uid: String,
         target_rv: ResourceVersion,
     },
+    /// Cascading Namespace deletion: drains every object in the Child Facet (Pods honour
+    /// their Finalizers), deletes the namespace's Parent-held Leases, then removes the
+    /// Child Facet with its SQLite store and finally the `Namespace` object itself.
+    DeleteNamespace {
+        name: String,
+        uid: String,
+        target_rv: ResourceVersion,
+    },
 }
 
 /// Symmetric Child Facet isolation and lifecycle port shared by both:

@@ -181,6 +181,13 @@ pub struct PodSpec {
     pub referenced_secrets: Vec<String>,
     pub referenced_config_maps: Vec<String>,
     pub containers: Vec<String>,
+    /// The complete wire-format `spec` (JSON) as last written by the client: container
+    /// images, commands, ports, probes, resources, volumes, etc. Adapters re-encode from
+    /// it so the Pod round-trips losslessly to a real kubelet. The typed fields above stay
+    /// authoritative for the core (scheduling, `NodeRestriction`); `nodeName` in
+    /// particular is always taken from `node_name`, never from this document.
+    #[serde(default)]
+    pub wire_spec_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

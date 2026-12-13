@@ -60,6 +60,12 @@ impl BroadcastWatchBus {
         self.tx.subscribe()
     }
 
+    /// Number of live subscribers (one per running Watch stream).
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
     /// Number of events currently retained for resume.
     #[must_use]
     pub fn retained_len(&self) -> usize {

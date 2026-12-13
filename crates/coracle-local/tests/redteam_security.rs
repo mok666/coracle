@@ -591,7 +591,11 @@ async fn redteam_node_restriction_cross_node_attacks_are_403() {
     .json()
     .await
     .unwrap();
-    assert!(pod_a_now["spec"].get("volumes").is_none());
+    // The Pod was created with `volumes: []` (now preserved losslessly); the node's
+    // attempt to mount `unref` never landed.
+    assert!(pod_a_now["spec"]["volumes"]
+        .as_array()
+        .is_none_or(|v| v.iter().all(|vol| vol["secret"]["secretName"] != "unref")));
     assert_eq!(rv_of(&pod_a_now), rv_of(&pod_a));
     let node_b_now: Value = get(&http, &format!("{base}/api/v1/nodes/node-b"), ADMIN)
         .await
@@ -982,4 +986,264 @@ fn redteam_kubeconfig_is_real_yaml_and_injection_safe() {
     assert_eq!(v["users"][0]["user"]["token"].as_str(), Some(evil_token));
     assert!(v["users"][0]["user"].get("injected").is_none());
     assert_eq!(v["current-context"].as_str(), Some("n: {a}"));
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 (Copilot review 6319568744) attack regressions
+// ---------------------------------------------------------------------------
+
+/// JSON Patch `copy` amplification: a ~1 KiB request that would double the document
+/// 40 times is rejected with 413 *before* the intermediate document is built; the object
+/// is untouched and the server stays healthy (review #2).
+#[tokio::test]
+async fn redteam_json_patch_copy_amplification_is_rejected_413() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let url = format!("{base}/api/v1/namespaces/default/configmaps");
+    let created: Value = post(
+        &http,
+        &url,
+        ADMIN,
+        &cm_obj("default", "amp", &[("seed", &"x".repeat(128))], &[]),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let ops: Vec<Value> = (0..40)
+        .map(|i| json!({"op": "copy", "from": "/data", "path": format!("/data/copy{i}")}))
+        .collect();
+    let body = Value::Array(ops);
+    assert!(serde_json::to_vec(&body).unwrap().len() < 4096);
+    let started = std::time::Instant::now();
+    let resp = patch(&http, &format!("{url}/amp"), ADMIN, JSONPATCH, &body).await;
+    assert_eq!(resp.status(), 413);
+    let status: Value = resp.json().await.unwrap();
+    assert_eq!(status["kind"], "Status");
+    assert_eq!(status["reason"], "RequestEntityTooLarge");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "amplification must be cut off early"
+    );
+    // Too many operations are rejected outright as well.
+    let many: Vec<Value> = (0..10_001)
+        .map(|_| json!({"op": "test", "path": "/data/seed", "value": "nope"}))
+        .collect();
+    let resp = patch(
+        &http,
+        &format!("{url}/amp"),
+        ADMIN,
+        JSONPATCH,
+        &Value::Array(many),
+    )
+    .await;
+    assert_eq!(resp.status(), 413);
+    let now: Value = get(&http, &format!("{url}/amp"), ADMIN)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rv_of(&now), rv_of(&created));
+    assert_eq!(now["data"].as_object().unwrap().len(), 1);
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// `timeoutSeconds` that cannot be represented as a deadline is a 400 up front — never a
+/// 200 followed by a panicking Watch pump (review #18).
+#[tokio::test]
+async fn redteam_watch_timeout_overflow_is_rejected_400() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    for t in [
+        u64::MAX.to_string(),
+        (u64::MAX / 2).to_string(),
+        (u64::MAX / 1000).to_string(),
+        (7 * 24 * 60 * 60 + 1).to_string(),
+    ] {
+        let resp = get(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds={t}"),
+            ADMIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 400, "timeoutSeconds={t}");
+        let status: Value = resp.json().await.unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["code"], 400);
+    }
+    // The documented maximum is still accepted (deadline computed with checked_add).
+    let resp = get(
+        &http,
+        &format!(
+            "{base}/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds={}",
+            7 * 24 * 60 * 60
+        ),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    drop(resp);
+    // A sane timeout still works and the server is unharmed.
+    let resp = get(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=0"),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// A guest trap (fuel exhaustion at *every* point of a request, including inside
+/// `coracle_facet_eval` while the guest mailbox lock is held) never leaves a poisoned
+/// instance behind: the namespace keeps accepting writes immediately, without
+/// `recover()`, and the facet's SQLite data survives (review #20).
+#[tokio::test]
+async fn redteam_trapped_guest_instance_is_replaced() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let url = format!("{base}/api/v1/namespaces/default/configmaps");
+    assert_eq!(
+        post(
+            &http,
+            &url,
+            ADMIN,
+            &cm_obj("default", "keep", &[("k", "v")], &[])
+        )
+        .await
+        .status(),
+        201
+    );
+    let facet = coracle_ports::FacetId::Namespace("default".to_owned());
+    // Sweep the fuel budget so traps land in reset, chunk push, eval (lock held) and read.
+    let mut fuel = 1u64;
+    let mut traps = 0u64;
+    let mut i = 0usize;
+    while fuel < 20_000_000 {
+        let trapped = {
+            let mut cp = srv.runtime().cp.lock().unwrap();
+            cp.facets_mut()
+                .inject_fuel_exhaustion(&facet, fuel)
+                .is_err()
+        };
+        if trapped {
+            traps += 1;
+        }
+        // The very next write must succeed on a healthy, replaced instance.
+        let resp = post(
+            &http,
+            &url,
+            ADMIN,
+            &cm_obj("default", &format!("after-{i}"), &[("k", "v")], &[]),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            201,
+            "write after trap at fuel {fuel} must succeed: {}",
+            resp.text().await.unwrap()
+        );
+        fuel = fuel.saturating_mul(3);
+        i += 1;
+    }
+    assert!(
+        traps >= 5,
+        "the sweep must actually trap the guest ({traps})"
+    );
+    {
+        let cp = srv.runtime().cp.lock().unwrap();
+        assert_eq!(cp.facets().facet_trap_count(&facet), traps);
+        assert!(coracle_ports::FacetSupervisorPort::is_alive(
+            cp.facets(),
+            &facet
+        ));
+    }
+    let keep = get(&http, &format!("{url}/keep"), ADMIN).await;
+    assert_eq!(keep.status(), 200, "durable SQLite state survives traps");
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// Names that would later be unusable as Child Facet identities are rejected at POST, and
+/// a store that already contains one (written by an older build) cannot brick restart
+/// (review #3).
+#[tokio::test]
+async fn redteam_invalid_object_names_cannot_brick_restart() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let too_long = "a".repeat(64);
+    for bad in ["foo.bar", "Foo", "-a", "a-", too_long.as_str(), "a_b"] {
+        let resp = post(
+            &http,
+            &format!("{base}/api/v1/namespaces"),
+            ADMIN,
+            &ns_obj(bad),
+        )
+        .await;
+        assert_eq!(resp.status(), 422, "namespace name {bad:?}");
+    }
+    for bad in ["a..b", ".a", "a.", "a.-b", "UPPER", "a_b"] {
+        let resp = post(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/configmaps"),
+            ADMIN,
+            &cm_obj("default", bad, &[], &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), 422, "object name {bad:?}");
+    }
+    // Valid DNS subdomain names are still accepted for namespaced objects.
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/configmaps"),
+            ADMIN,
+            &cm_obj("default", "kube-root-ca.crt", &[], &[]),
+        )
+        .await
+        .status(),
+        201
+    );
+    srv.shutdown().await;
+
+    // Simulate a legacy store holding a Namespace name that is not a DNS label.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("cluster.sqlite")).unwrap();
+        let legacy = coracle_ports::KubeObject::Namespace(coracle_ports::Namespace {
+            meta: coracle_ports::ObjectMeta::new("legacy.bad", None),
+            phase: "Active".to_owned(),
+        });
+        conn.execute(
+            "INSERT INTO objects (kind, namespace, name, json) VALUES ('Namespace', '', 'legacy.bad', ?1)",
+            rusqlite::params![serde_json::to_string(&legacy).unwrap()],
+        )
+        .unwrap();
+    }
+    let srv = start_server(test_config(dir.path()))
+        .await
+        .expect("restart must survive a legacy invalid Namespace name");
+    let base = srv.base_url();
+    healthy(&http, &base).await;
+    let resp = get(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/configmaps/kube-root-ca.crt"),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    srv.shutdown().await;
 }

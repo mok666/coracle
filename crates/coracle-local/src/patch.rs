@@ -19,6 +19,14 @@ use crate::wire::HttpError;
 /// Maximum nesting depth accepted for patch documents (stack-exhaustion guard).
 const MAX_DEPTH: usize = 64;
 
+/// Upper bound on the (approximate, serialized) size of any intermediate JSON Patch
+/// document. `copy` can otherwise double the document per operation (exponential
+/// amplification from a tiny request), exhausting memory before type validation.
+pub const MAX_PATCHED_DOC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of RFC 6902 operations in one request (kube-apiserver uses 10000).
+pub const MAX_JSON_PATCH_OPS: usize = 10_000;
+
 /// The patch flavour requested by `Content-Type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchKind {
@@ -130,6 +138,21 @@ fn strategic_merge(
         *target = patch.clone();
         return Ok(());
     };
+    match pmap.get("$patch") {
+        None => {}
+        Some(Value::String(d)) if d == "replace" || d == "merge" => {}
+        Some(Value::String(d)) if d == "delete" => {
+            // Child maps are removed by the caller; only the document root ends up here.
+            return Err(HttpError::bad_request(
+                "$patch: delete cannot be applied to the whole object",
+            ));
+        }
+        Some(_) => {
+            return Err(HttpError::bad_request(
+                "unsupported $patch directive (expected replace, merge or delete)",
+            ));
+        }
+    }
     if pmap.get("$patch").and_then(Value::as_str) == Some("replace") {
         let mut replaced = patch.clone();
         if let Value::Object(m) = &mut replaced {
@@ -159,7 +182,8 @@ fn strategic_merge(
         if k.starts_with('$') {
             continue;
         }
-        if v.is_null() {
+        if v.is_null() || is_delete_directive(v) {
+            // `null` or `{"$patch": "delete"}`: remove the whole field from the parent.
             tmap.remove(k);
             continue;
         }
@@ -182,6 +206,23 @@ fn strategic_merge(
     Ok(())
 }
 
+/// `{"$patch": "delete"}` addressed at a map field.
+fn is_delete_directive(v: &Value) -> bool {
+    v.as_object()
+        .and_then(|m| m.get("$patch"))
+        .and_then(Value::as_str)
+        == Some("delete")
+}
+
+/// A list element that is only a list-level directive (e.g. `{"$patch": "replace"}`).
+fn is_list_directive(v: &Value) -> Option<&str> {
+    let m = v.as_object()?;
+    if m.len() != 1 {
+        return None;
+    }
+    m.get("$patch").and_then(Value::as_str)
+}
+
 fn strip_directives(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -194,6 +235,32 @@ fn strip_directives(v: &mut Value) {
 }
 
 fn merge_list(field: &str, existing: &mut Vec<Value>, items: &[Value]) -> Result<(), HttpError> {
+    // List-level directives come first: `[{"$patch": "replace"}, ...]` replaces the whole
+    // list with the remaining elements (the directive element itself is dropped).
+    let mut replace = false;
+    for it in items {
+        match is_list_directive(it) {
+            None => {}
+            Some("replace") => replace = true,
+            Some(_) => {
+                return Err(HttpError::bad_request(format!(
+                    "unsupported list-level $patch directive in '{field}'"
+                )));
+            }
+        }
+    }
+    if replace {
+        *existing = items
+            .iter()
+            .filter(|it| is_list_directive(it).is_none())
+            .cloned()
+            .map(|mut it| {
+                strip_directives(&mut it);
+                it
+            })
+            .collect();
+        return Ok(());
+    }
     if field == "finalizers" {
         // metadata.finalizers: patchStrategy=merge on a primitive list (set union).
         for it in items {
@@ -345,10 +412,60 @@ fn remove(root: &mut Value, path: &[String]) -> Result<Value, HttpError> {
     }
 }
 
+/// Approximate serialized size of `v`, scanning at most until `limit` is exceeded
+/// (so measuring a huge value costs no more than the remaining budget).
+fn approx_size_within(v: &Value, limit: usize) -> Option<usize> {
+    let mut total = 0usize;
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        let own = match node {
+            Value::Null | Value::Bool(_) => 5,
+            Value::Number(_) => 24,
+            Value::String(s) => s.len().saturating_add(2),
+            Value::Array(a) => {
+                stack.extend(a.iter());
+                a.len().saturating_add(2)
+            }
+            Value::Object(o) => {
+                let mut keys = 2usize;
+                for (k, child) in o {
+                    keys = keys.saturating_add(k.len()).saturating_add(4);
+                    stack.push(child);
+                }
+                keys
+            }
+        };
+        total = total.saturating_add(own);
+        if total > limit {
+            return None;
+        }
+    }
+    Some(total)
+}
+
 fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
     let ops = patch
         .as_array()
         .ok_or_else(|| HttpError::bad_request("JSON patch must be an array of operations"))?;
+    if ops.len() > MAX_JSON_PATCH_OPS {
+        return Err(HttpError::payload_too_large(format!(
+            "JSON patch has more than {MAX_JSON_PATCH_OPS} operations"
+        )));
+    }
+    let too_large = || {
+        HttpError::payload_too_large(format!(
+            "patched object exceeds the {MAX_PATCHED_DOC_BYTES}-byte size limit"
+        ))
+    };
+    // Conservative running size of the intermediate document: every value that is
+    // inserted (add/replace/copy/move) is charged *before* it is cloned or inserted.
+    let mut doc_size = approx_size_within(target, MAX_PATCHED_DOC_BYTES).ok_or_else(too_large)?;
+    let mut charge = |v: &Value| -> Result<(), HttpError> {
+        let budget = MAX_PATCHED_DOC_BYTES.saturating_sub(doc_size);
+        let size = approx_size_within(v, budget).ok_or_else(too_large)?;
+        doc_size = doc_size.saturating_add(size);
+        Ok(())
+    };
     let mut doc = target.clone();
     for op in ops {
         let o = op
@@ -375,12 +492,17 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
                 })?)
             };
         match name {
-            "add" => add(&mut doc, &path, value()?)?,
+            "add" => {
+                let v = value()?;
+                charge(&v)?;
+                add(&mut doc, &path, v)?;
+            }
             "remove" => {
                 remove(&mut doc, &path)?;
             }
             "replace" => {
                 let v = value()?;
+                charge(&v)?;
                 *get_mut(&mut doc, &path)? = v;
             }
             "move" => {
@@ -392,7 +514,10 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
                 add(&mut doc, &path, v)?;
             }
             "copy" => {
-                let v = get_ref(&doc, &from()?)?.clone();
+                let src = get_ref(&doc, &from()?)?;
+                // Budget check happens on the borrowed source, before any clone.
+                charge(src)?;
+                let v = src.clone();
                 add(&mut doc, &path, v)?;
             }
             "test" => {
@@ -476,6 +601,70 @@ mod tests {
                 .unwrap_err()
                 .code,
             400
+        );
+    }
+
+    #[test]
+    fn strategic_object_delete_directive_removes_field() {
+        let t = json!({"metadata": {"labels": {"a": "1"}, "annotations": {"x": "y"}}});
+        let p = json!({"metadata": {"labels": {"$patch": "delete"}}});
+        let out = apply_patch(PatchKind::Strategic, &t, &p).unwrap();
+        assert_eq!(out, json!({"metadata": {"annotations": {"x": "y"}}}));
+        // Root-level delete is rejected instead of silently ignored.
+        let root = json!({"$patch": "delete"});
+        assert_eq!(
+            apply_patch(PatchKind::Strategic, &t, &root)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let bogus = json!({"metadata": {"labels": {"$patch": "explode"}}});
+        assert_eq!(
+            apply_patch(PatchKind::Strategic, &t, &bogus)
+                .unwrap_err()
+                .code,
+            400
+        );
+    }
+
+    #[test]
+    fn strategic_list_level_replace_directive() {
+        let t = json!({"status": {"conditions": [
+            {"type": "Ready", "status": "False"}, {"type": "Disk", "status": "False"}
+        ]}});
+        let p = json!({"status": {"conditions": [
+            {"$patch": "replace"}, {"type": "Ready", "status": "True"}
+        ]}});
+        let out = apply_patch(PatchKind::Strategic, &t, &p).unwrap();
+        assert_eq!(
+            out["status"]["conditions"],
+            json!([{"type": "Ready", "status": "True"}])
+        );
+        // Primitive set lists honour it too.
+        let t = json!({"metadata": {"finalizers": ["a", "b"]}});
+        let p = json!({"metadata": {"finalizers": [{"$patch": "replace"}, "c"]}});
+        let out = apply_patch(PatchKind::Strategic, &t, &p).unwrap();
+        assert_eq!(out["metadata"]["finalizers"], json!(["c"]));
+    }
+
+    #[test]
+    fn json_patch_copy_amplification_is_bounded() {
+        let big = "x".repeat(128);
+        let t = json!({"data": {"seed": big}});
+        // Each copy doubles /data: 40 ops would be ~2^40 * 128 bytes without a budget.
+        let ops: Vec<Value> = (0..40)
+            .map(|i| json!({"op": "copy", "from": "/data", "path": format!("/data/c{i}")}))
+            .collect();
+        let err = apply_patch(PatchKind::Json, &t, &Value::Array(ops)).unwrap_err();
+        assert_eq!(err.code, 413);
+        let too_many: Vec<Value> = (0..=MAX_JSON_PATCH_OPS)
+            .map(|_| json!({"op": "test", "path": "/data/seed", "value": "x"}))
+            .collect();
+        assert_eq!(
+            apply_patch(PatchKind::Json, &t, &Value::Array(too_many))
+                .unwrap_err()
+                .code,
+            413
         );
     }
 

@@ -13,10 +13,13 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use axum::Router;
-use coracle_core::{check_cas, project_watch_event, ControlPlane, FieldSelector, LabelSelector};
+use coracle_core::{
+    check_cas, is_dns_label, project_watch_event, ControlPlane, DeleteOutcome, FieldSelector,
+    LabelSelector,
+};
 use coracle_ports::{
     ApiError, CallerIdentity, FacetId, FacetSupervisorPort, KubeObject, Pod, ResourceKey,
-    ResourceKind, ResourceVersion, StateStorePort, WatchBusPort, WatchEvent, WatchEventKind,
+    ResourceKind, ResourceVersion, StateStorePort, Verb, WatchBusPort, WatchEvent, WatchEventKind,
     WatchOptions,
 };
 use serde_json::{json, Value};
@@ -47,6 +50,10 @@ pub type StandaloneControlPlane =
 
 /// Interval between Watch bookmarks when `allowWatchBookmarks=true`.
 const BOOKMARK_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound for `timeoutSeconds` (7 days). Platform-independent, so the 400 does not
+/// depend on how far a given OS can represent `Instant`; `checked_add` still guards the
+/// final deadline computation.
+const MAX_WATCH_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
 /// Per-stream buffered frames between the Watch pump and the HTTP body.
 const WATCH_FRAME_BUFFER: usize = 64;
 
@@ -131,8 +138,15 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
     cp.restore_supervisor_state()?;
     let namespaces = cp.store().list(ResourceKind::Namespace, None)?;
     for ns in namespaces {
-        cp.facets_mut()
-            .get(&FacetId::Namespace(ns.meta().name.clone()))?;
+        let name = ns.meta().name.clone();
+        if !is_dns_label(&name) {
+            // Defence in depth: such a Namespace can no longer be created (POST validates
+            // DNS labels), but a store written by an older build must not make the whole
+            // server unbootable. It is served from the Parent store without a Child Facet.
+            eprintln!("coracle-local: skipping Child Facet for invalid Namespace name {name:?}");
+            continue;
+        }
+        cp.facets_mut().get(&FacetId::Namespace(name))?;
     }
     // Replay persisted intents; facets that are still unavailable keep them queued.
     let _ = cp.reconcile_facets();
@@ -153,13 +167,11 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
         .map_err(|e| startup_err("failed to read local_addr", e))?;
 
     let mut tasks = Vec::new();
-    let mut server_shutdown = runtime.shutdown.clone();
-    tasks.push(tokio::spawn(async move {
-        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-            wait_shutdown(&mut server_shutdown).await;
-        });
-        let _ = server.await;
-    }));
+    tasks.push(tokio::spawn(serve_connections(
+        listener,
+        router,
+        runtime.shutdown.clone(),
+    )));
     if let Some(interval) = config.controller_interval {
         tasks.push(tokio::spawn(controller_loop(runtime.clone(), interval)));
     }
@@ -170,6 +182,65 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
         shutdown_tx,
         tasks,
     })
+}
+
+/// How long graceful shutdown waits for in-flight connections before force-closing them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
+/// HTTP accept loop with *bounded* graceful shutdown.
+///
+/// On shutdown the listener stops accepting, every connection is asked to finish
+/// gracefully (Watch pumps end their streams on the same signal), and after
+/// [`SHUTDOWN_GRACE`] any connection that still cannot finish — typically a Watch client
+/// that stopped reading, so its socket and frame buffers are full and the final writes
+/// can never complete — is force-closed. Shutdown therefore always terminates and always
+/// releases the runtime (and with it the SQLite stores).
+async fn serve_connections(
+    listener: TcpListener,
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::service::TowerToHyperService;
+
+    let (close_tx, close_rx) = watch::channel(false);
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else {
+                    continue;
+                };
+                let svc = TowerToHyperService::new(router.clone());
+                let mut close = close_rx.clone();
+                conns.spawn(async move {
+                    let builder = Builder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        () = wait_shutdown(&mut close) => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = close_tx.send(true);
+    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    }
 }
 
 /// Resolves once the runtime's shutdown flag is raised (or its sender is dropped).
@@ -239,16 +310,16 @@ fn item_routes(
                 respond(handle_patch(&rt, &h, d, Some(ns), name, sub, &body))
             },
         );
-        if d.kind == ResourceKind::Pod && sub.is_none() {
+        if sub.is_none() && d.verbs.contains(&"delete") {
             r = r.delete(
                 move |State(rt): Rt, h: HeaderMap, Path((ns, name)): Path<(String, String)>| async move {
-                    handle_delete_pod(&rt, &h, ns, name)
+                    handle_delete(&rt, &h, d, Some(ns), name)
                 },
             );
         }
         r
     } else {
-        get(
+        let mut r = get(
             move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>| async move {
                 respond(handle_get(&rt, &h, d, None, name))
             },
@@ -262,7 +333,15 @@ fn item_routes(
             move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>, body: Bytes| async move {
                 respond(handle_patch(&rt, &h, d, None, name, sub, &body))
             },
-        )
+        );
+        if sub.is_none() && d.verbs.contains(&"delete") {
+            r = r.delete(
+                move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>| async move {
+                    handle_delete(&rt, &h, d, None, name)
+                },
+            );
+        }
+        r
     }
 }
 
@@ -616,8 +695,14 @@ fn handle_put(
     let mut obj = decode_object(d.kind, &parse_body(body)?)?;
     bind_identity(d, ns.as_deref(), Some(&name), &mut obj)?;
     let mut cp = lock_cp(rt)?;
-    let current = cp.get(&caller, &key_for(d, ns.as_deref(), &name))?;
-    let updated = commit_update(&mut cp, &caller, d, sub, current, obj)?;
+    // PUT is authorized as `update` alone; the CAS base is read internally.
+    let current = cp.read_for_write(
+        &caller,
+        Verb::Update,
+        &key_for(d, ns.as_deref(), &name),
+        sub,
+    )?;
+    let updated = commit_update(&mut cp, &caller, Verb::Update, d, sub, current, obj)?;
     Ok((StatusCode::OK, encode_object(&updated)))
 }
 
@@ -639,11 +724,14 @@ fn handle_patch(
     )?;
     let patch = parse_body(body)?;
     let mut cp = lock_cp(rt)?;
-    let current = cp.get(&caller, &key_for(d, ns.as_deref(), &name))?;
+    // PATCH is authorized as `patch` alone (no extra get/update): the patch base is read
+    // internally and the result is committed under CAS against that same base.
+    let current =
+        cp.read_for_write(&caller, Verb::Patch, &key_for(d, ns.as_deref(), &name), sub)?;
     let patched = apply_patch(kind, &encode_object(&current), &patch)?;
     let mut obj = decode_object(d.kind, &patched)?;
     bind_identity(d, ns.as_deref(), Some(&name), &mut obj)?;
-    let updated = commit_update(&mut cp, &caller, d, sub, current, obj)?;
+    let updated = commit_update(&mut cp, &caller, Verb::Patch, d, sub, current, obj)?;
     Ok((StatusCode::OK, encode_object(&updated)))
 }
 
@@ -654,6 +742,7 @@ fn handle_patch(
 fn commit_update(
     cp: &mut StandaloneControlPlane,
     caller: &CallerIdentity,
+    verb: Verb,
     d: &ResourceDef,
     sub: Option<&str>,
     current: KubeObject,
@@ -674,39 +763,43 @@ fn commit_update(
 
     match (current, new, sub) {
         (KubeObject::Pod(_), KubeObject::Pod(p), Some("status")) => Ok(KubeObject::Pod(
-            cp.update_pod_status(caller, &ns, &name, p.phase, expected)?,
+            cp.update_pod_status_as(caller, verb, &ns, &name, p.phase, expected)?,
         )),
         (KubeObject::Pod(cur), KubeObject::Pod(p), None) => {
-            update_pod(cp, caller, &ns, &name, cur, p, expected)
+            update_pod(cp, caller, verb, &ns, &name, cur, p, expected)
         }
         (KubeObject::Node(cur), KubeObject::Node(n), Some("status")) => {
             let mut merged = cur;
             merged.ready = n.ready;
             merged.conditions = n.conditions;
             merged.meta.resource_version = expected;
-            Ok(cp.update_cas(caller, KubeObject::Node(merged), expected)?)
+            Ok(cp.update_cas_as(
+                caller,
+                verb,
+                Some("status"),
+                KubeObject::Node(merged),
+                expected,
+            )?)
         }
         (KubeObject::Node(cur), KubeObject::Node(mut n), None) => {
             // The main resource never mutates status (Kubernetes subresource semantics).
             n.ready = cur.ready;
             n.conditions = cur.conditions;
-            Ok(cp.update_cas(caller, KubeObject::Node(n), expected)?)
+            Ok(cp.update_cas_as(caller, verb, None, KubeObject::Node(n), expected)?)
         }
-        (KubeObject::Lease(cur), KubeObject::Lease(mut l), None) => {
-            if ns == "kube-node-lease" {
-                check_cas(expected, current_rv)?;
-                let duration = if l.lease_duration_ms == 0 {
-                    cur.lease_duration_ms
-                } else {
-                    l.lease_duration_ms
-                };
-                Ok(KubeObject::Lease(cp.renew_lease(caller, &name, duration)?))
-            } else {
-                l.renew_time_ms = coracle_ports::ClockPort::now_millis(cp.clock());
-                Ok(cp.update_cas(caller, KubeObject::Lease(l), expected)?)
-            }
+        (KubeObject::Lease(_), KubeObject::Lease(l), None) if ns == "kube-node-lease" => {
+            // Node heartbeat: the request's metadata/spec are kept, renewTime comes from
+            // the server clock and the Node is marked Ready (core `update_node_lease`).
+            check_cas(expected, current_rv)?;
+            Ok(KubeObject::Lease(
+                cp.update_node_lease(caller, verb, l, expected)?,
+            ))
         }
-        (_, other, None) => Ok(cp.update_cas(caller, other, expected)?),
+        (KubeObject::Lease(_), KubeObject::Lease(mut l), None) => {
+            l.renew_time_ms = coracle_ports::ClockPort::now_millis(cp.clock());
+            Ok(cp.update_cas_as(caller, verb, None, KubeObject::Lease(l), expected)?)
+        }
+        (_, other, None) => Ok(cp.update_cas_as(caller, verb, None, other, expected)?),
         (_, _, Some(_)) => Err(HttpError::not_found(format!(
             "subresource is not supported for {}",
             d.plural
@@ -714,9 +807,11 @@ fn commit_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_pod(
     cp: &mut StandaloneControlPlane,
     caller: &CallerIdentity,
+    verb: Verb,
     ns: &str,
     name: &str,
     cur: Pod,
@@ -754,7 +849,7 @@ fn update_pod(
         let mut rv = expected;
         let mut last = cur;
         for f in &removed {
-            last = cp.remove_pod_finalizer(caller, ns, name, f, rv)?;
+            last = cp.remove_pod_finalizer_as(caller, verb, ns, name, f, rv)?;
             rv = last.meta.resource_version;
         }
         return Ok(KubeObject::Pod(last));
@@ -779,39 +874,42 @@ fn update_pod(
         ));
     }
     new.phase = cur.phase;
-    Ok(cp.update_cas(caller, KubeObject::Pod(new), expected)?)
+    Ok(cp.update_cas_as(caller, verb, None, KubeObject::Pod(new), expected)?)
 }
 
-fn handle_delete_pod(
+/// Kubernetes DELETE for every deletable resource (core `delete_object`: `delete`
+/// authorization, Finalizer-aware termination, Watch `DELETED`, cascading Namespace GC).
+fn handle_delete(
     rt: &StandaloneRuntime,
     headers: &HeaderMap,
-    ns: String,
+    d: &'static ResourceDef,
+    ns: Option<String>,
     name: String,
 ) -> Response {
     let result = (|| -> Result<Response, HttpError> {
         let caller = authenticate(rt, headers)?;
-        validate_scope(Some(&ns), Some(&name))?;
+        validate_scope(ns.as_deref(), Some(&name))?;
         let mut cp = lock_cp(rt)?;
-        let rv = cp.delete_pod(&caller, &ns, &name)?;
-        let key = ResourceKey::namespaced(ResourceKind::Pod, &ns, &name);
-        // Internal read after the delete was authorized above.
-        Ok(match cp.get(&CallerIdentity::ClusterAdmin, &key) {
-            Ok(obj) => json_response(StatusCode::OK, &encode_object(&obj)),
-            Err(ApiError::FacetUnavailable { .. }) => json_response(
+        let key = key_for(d, ns.as_deref(), &name);
+        Ok(match cp.delete_object(&caller, &key)? {
+            DeleteOutcome::Deleted(Some(obj)) | DeleteOutcome::Terminating(obj) => {
+                json_response(StatusCode::OK, &encode_object(&obj))
+            }
+            DeleteOutcome::Deleted(None) => json_response(
+                StatusCode::OK,
+                &json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": "Success", "code": 200,
+                    "details": { "name": name, "kind": d.plural },
+                }),
+            ),
+            DeleteOutcome::Accepted(rv) => json_response(
                 StatusCode::ACCEPTED,
                 &json!({
                     "kind": "Status", "apiVersion": "v1", "metadata": {},
                     "status": "Success", "code": 202,
                     "message": "deletion intent persisted; the Child Facet is restarting",
-                    "details": { "name": name, "kind": "pods", "resourceVersion": rv.value().to_string() },
-                }),
-            ),
-            Err(_) => json_response(
-                StatusCode::OK,
-                &json!({
-                    "kind": "Status", "apiVersion": "v1", "metadata": {},
-                    "status": "Success", "code": 200,
-                    "details": { "name": name, "kind": "pods" },
+                    "details": { "name": name, "kind": d.plural, "resourceVersion": rv.value().to_string() },
                 }),
             ),
         })
@@ -829,7 +927,8 @@ struct WatchParams {
     field_selector: Option<String>,
     label_selector: Option<String>,
     allow_bookmarks: bool,
-    timeout: Option<Duration>,
+    /// Absolute end of the stream (`timeoutSeconds`), computed with checked arithmetic.
+    deadline: Option<tokio::time::Instant>,
 }
 
 fn flag(q: &HashMap<String, String>, k: &str) -> bool {
@@ -855,11 +954,27 @@ fn handle_list_or_watch(
             field_selector: non_empty(q, "fieldSelector"),
             label_selector: non_empty(q, "labelSelector"),
             allow_bookmarks: flag(q, "allowWatchBookmarks"),
-            timeout: match q.get("timeoutSeconds") {
+            deadline: match q.get("timeoutSeconds") {
                 None => None,
-                Some(s) => Some(Duration::from_secs(s.parse::<u64>().map_err(|_| {
-                    HttpError::bad_request("timeoutSeconds must be a non-negative integer")
-                })?)),
+                Some(s) => {
+                    let secs = s.parse::<u64>().map_err(|_| {
+                        HttpError::bad_request("timeoutSeconds must be a non-negative integer")
+                    })?;
+                    if secs > MAX_WATCH_TIMEOUT_SECS {
+                        return Err(HttpError::bad_request(format!(
+                            "timeoutSeconds must not exceed {MAX_WATCH_TIMEOUT_SECS}"
+                        )));
+                    }
+                    // An unrepresentable deadline is rejected up front instead of
+                    // panicking inside the Watch pump after the 200 was sent.
+                    Some(
+                        tokio::time::Instant::now()
+                            .checked_add(Duration::from_secs(secs))
+                            .ok_or_else(|| {
+                                HttpError::bad_request("timeoutSeconds is out of range")
+                            })?,
+                    )
+                }
             },
         };
         if flag(q, "watch") {
@@ -920,19 +1035,11 @@ fn start_watch(
             label_selector: params.label_selector.clone(),
             allow_bookmarks: params.allow_bookmarks,
         };
-        // Authorizes Watch, validates selectors and enforces the 410 horizon.
-        let batch = cp.watch(&caller, &opts)?;
-        let mut initial = batch.events;
-        if matches!(params.rv, None | Some(ResourceVersion::ZERO)) {
-            // "Start at most recent": synthesize ADDED for the current state.
-            let list = cp.list(
-                &caller,
-                d.kind,
-                ns.as_deref(),
-                params.field_selector.as_deref(),
-                params.label_selector.as_deref(),
-            )?;
-            initial = list
+        let (initial, latest_rv) = if matches!(params.rv, None | Some(ResourceVersion::ZERO)) {
+            // "Start at most recent": synthesize ADDED for the current state. The snapshot
+            // is part of the Watch, so it is authorized as `watch` only (no extra `list`).
+            let snapshot = cp.watch_snapshot(&caller, &opts)?;
+            let initial = snapshot
                 .items
                 .into_iter()
                 .map(|obj| WatchEvent {
@@ -944,9 +1051,14 @@ fn start_watch(
                     prev_object: None,
                 })
                 .collect();
-        }
+            (initial, snapshot.resource_version)
+        } else {
+            // Authorizes Watch, validates selectors and enforces the 410 horizon.
+            let batch = cp.watch(&caller, &opts)?;
+            (batch.events, batch.latest_rv)
+        };
         let rx = cp.watch_bus().subscribe();
-        (initial, rx, batch.latest_rv.max(from_rv))
+        (initial, rx, latest_rv.max(from_rv))
     };
 
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(WATCH_FRAME_BUFFER);
@@ -987,8 +1099,15 @@ struct WatchPump {
 }
 
 impl WatchPump {
+    /// Sends one frame. Returns `false` once the client is gone *or* the server is
+    /// shutting down: a client that stopped reading (full TCP + frame buffer) can never
+    /// block graceful shutdown.
     async fn send(&self, v: &Value) -> bool {
-        self.tx.send(Ok(frame(v))).await.is_ok()
+        let mut shutdown = self.rt.shutdown.clone();
+        tokio::select! {
+            r = self.tx.send(Ok(frame(v))) => r.is_ok(),
+            () = wait_shutdown(&mut shutdown) => false,
+        }
     }
 
     fn matches(&self, obj: &KubeObject) -> bool {
@@ -1061,12 +1180,16 @@ impl WatchPump {
             }
         }
         let mut shutdown = self.rt.shutdown.clone();
-        let deadline = self.params.timeout.map(|t| tokio::time::Instant::now() + t);
+        let deadline = self.params.deadline;
         let mut bookmarks = tokio::time::interval(BOOKMARK_INTERVAL);
         bookmarks.tick().await;
         loop {
             let recv = tokio::select! {
                 () = wait_shutdown(&mut shutdown) => return,
+                // The HTTP body receiver was dropped (client disconnected): release the
+                // task, its broadcast subscription and the runtime handle immediately,
+                // even when no matching event would ever reach `send`.
+                () = self.tx.closed() => return,
                 () = async {
                     match deadline {
                         Some(d) => tokio::time::sleep_until(d).await,

@@ -10,7 +10,10 @@
 //! JSON) / Delete / Finalizer removal / reconcile ticks / Watch compaction / facet
 //! `abort()` + `recover()` / `delete()` of an *unloaded* facet / **Parent Supervisor
 //! process restart** with facet and intent restore / Watch fan-out bursts that force the
-//! broadcast `Lagged` path.
+//! broadcast `Lagged` path / ConfigMap DELETE / full Namespace delete cascades / guest
+//! traps (fuel exhaustion at arbitrary points) / the crash window between the last
+//! Finalizer removal reaching the Child Facet and `FinalizeDelete` being persisted /
+//! same-name Pod re-creation racing a durable delete intent (uid identity).
 //!
 //! After **every** step the harness checks:
 //! - P1: every mutation's `resourceVersion` is strictly greater than any seen before.
@@ -84,6 +87,10 @@ struct PodModel {
     deleting: bool,
     /// A delete accepted while the facet was aborted (durable Parent intent, by name).
     pending_delete: bool,
+    /// RV the pending delete was accepted at: it only targets incarnations created before.
+    pending_rv: u64,
+    /// Creation RV of the current incarnation (encoded in its server-assigned uid).
+    created_rv: u64,
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +110,8 @@ impl Model {
         for p in self.pods.values_mut() {
             if p.pending_delete {
                 p.pending_delete = false;
-                if p.exists {
+                // uid identity: a delete never applies to a later same-name incarnation.
+                if p.exists && p.created_rv < p.pending_rv {
                     if p.has_finalizer {
                         p.deleting = true;
                     } else {
@@ -258,6 +266,10 @@ struct Harness {
     gone_checks: usize,
     unloaded_deletes: usize,
     aborts: usize,
+    traps: usize,
+    cm_deletes: usize,
+    ns_cascades: usize,
+    crash_windows: usize,
     /// RVs of the last burst and the observer relist count when it started.
     pending_burst: Option<(Vec<u64>, usize)>,
     lag_verified: usize,
@@ -448,11 +460,19 @@ impl Harness {
             self.expect_status(resp, 409, "duplicate pod").await;
         } else {
             let body = self.expect_status(resp, 201, "create pod").await;
-            self.see_rv(rv_of(&body));
+            let rv = rv_of(&body);
+            self.see_rv(rv);
+            assert_eq!(
+                body["metadata"]["uid"],
+                json!(format!("uid-{rv}")),
+                "{} uid must be server-assigned from the creation RV",
+                self.ctx()
+            );
             let p = self.model.pods.entry(name).or_default();
             p.exists = true;
             p.has_finalizer = fin;
             p.deleting = false;
+            p.created_rv = rv;
         }
     }
 
@@ -469,13 +489,27 @@ impl Harness {
         let exists = self.model.pods.get(&name).is_some_and(|p| p.exists);
         if !self.model.alpha_alive {
             // Durable Parent intent accepted even though the Child Facet is down.
-            self.expect_status(resp, 202, "delete on aborted facet")
+            let body = self
+                .expect_status(resp, 202, "delete on aborted facet")
                 .await;
-            self.model.pods.entry(name).or_default().pending_delete = true;
+            let rv: u64 = body["details"]["resourceVersion"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let p = self.model.pods.entry(name).or_default();
+            if !p.pending_delete {
+                // A repeated delete of the same (unknown) incarnation re-uses the intent.
+                p.pending_delete = true;
+                p.pending_rv = rv;
+            }
             self.model.reconcile();
         } else if exists {
             self.expect_status(resp, 200, "delete pod").await;
-            self.model.pods.entry(name).or_default().pending_delete = true;
+            let p = self.model.pods.entry(name).or_default();
+            // The intent carries the live Pod's uid: it targets exactly this incarnation.
+            p.pending_delete = true;
+            p.pending_rv = u64::MAX;
             // An accepted delete runs a reconcile pass on the Parent.
             self.model.reconcile();
         } else {
@@ -667,6 +701,224 @@ impl Harness {
         self.unloaded_deletes += 1;
     }
 
+    async fn op_delete_cm(&mut self) {
+        let ns = (*self.rng.pick(&NAMESPACES)).to_owned();
+        let name = (*self.rng.pick(&CM_NAMES)).to_owned();
+        let resp = auth(
+            self.http
+                .delete(format!("{}/{name}", self.url(&ns, "configmaps"))),
+            ADMIN,
+        )
+        .send()
+        .await
+        .unwrap();
+        let key = (ns.clone(), name);
+        if !self.alive(&ns) {
+            self.expect_status(resp, 503, "delete cm on aborted facet")
+                .await;
+        } else if self.model.cms.contains_key(&key) {
+            let body = self.expect_status(resp, 200, "delete cm").await;
+            self.see_rv(rv_of(&body));
+            self.model.cms.remove(&key);
+            self.cm_deletes += 1;
+        } else {
+            self.expect_status(resp, 404, "delete missing cm").await;
+        }
+    }
+
+    /// Fuel exhaustion at an arbitrary point of a guest request (possibly while the
+    /// guest mailbox lock is held). The model is unaffected: the facet must keep serving.
+    fn op_trap(&mut self) {
+        let mut ns = (*self.rng.pick(&NAMESPACES)).to_owned();
+        if !self.alive(&ns) {
+            // `beta` is never aborted by the harness.
+            "beta".clone_into(&mut ns);
+        }
+        // Log-uniform budget (1, 3, 9, ... 3^13) so traps land in every guest phase;
+        // the first injection always traps.
+        let fuel = if self.traps == 0 {
+            1
+        } else {
+            3u64.pow(u32::try_from(self.rng.below(14)).unwrap())
+        };
+        let facet = FacetId::Namespace(ns);
+        let trapped = self
+            .cp()
+            .facets_mut()
+            .inject_fuel_exhaustion(&facet, fuel)
+            .is_err();
+        if trapped {
+            self.traps += 1;
+        }
+    }
+
+    /// Crash window of review #9: the last Finalizer removal reached the Child Facet
+    /// SQLite, but the process died before `FinalizeDelete` was persisted. Only the
+    /// retained `MarkDeleting` can finish the delete after restart.
+    async fn op_crash_after_finalizer_write(&mut self) {
+        if !self.model.alpha_alive {
+            return;
+        }
+        let Some(name) = POD_NAMES.iter().find(|n| {
+            self.model
+                .pods
+                .get(**n)
+                .is_some_and(|p| p.exists && p.deleting && p.has_finalizer)
+        }) else {
+            return;
+        };
+        {
+            let mut cp = self.cp();
+            let facet = FacetId::Namespace("alpha".to_owned());
+            let key = ResourceKey::namespaced(ResourceKind::Pod, "alpha", *name);
+            let Some(KubeObject::Pod(mut pod)) = cp.facets().facet_get(&facet, &key).unwrap()
+            else {
+                panic!("model says pod {name} exists");
+            };
+            assert!(
+                cp.pending_intents().iter().any(|i| matches!(
+                    i,
+                    coracle_ports::FacetIntent::MarkDeleting { name: n, .. } if n == name
+                )),
+                "MarkDeleting must be retained while finalizers remain"
+            );
+            pod.meta.finalizers.clear();
+            cp.facets_mut()
+                .facet_put(&facet, KubeObject::Pod(pod))
+                .unwrap();
+        }
+        self.model.pods.get_mut(*name).unwrap().has_finalizer = false;
+        self.crash_windows += 1;
+        self.op_restart().await;
+    }
+
+    /// Full Namespace lifecycle: populate, DELETE (Terminating, creation forbidden, Pod
+    /// finalizers honoured), release, converge (objects DELETED, facet SQLite removed).
+    async fn op_namespace_cascade(&mut self) {
+        let ns = "gamma";
+        let ns_url = format!("{}/api/v1/namespaces", self.base);
+        let body = self
+            .expect_status(
+                post(&self.http, &ns_url, ADMIN, &ns_obj(ns)).await,
+                201,
+                "create gamma",
+            )
+            .await;
+        self.see_rv(rv_of(&body));
+        let body = self
+            .expect_status(
+                post(
+                    &self.http,
+                    &self.url(ns, "configmaps"),
+                    ADMIN,
+                    &cm_obj(ns, "g", &[("v", "g")], &[]),
+                )
+                .await,
+                201,
+                "gamma cm",
+            )
+            .await;
+        let rv = rv_of(&body);
+        self.see_rv(rv);
+        self.model.cms.insert(
+            (ns.to_owned(), "g".to_owned()),
+            CmModel {
+                rv,
+                value: "g".to_owned(),
+            },
+        );
+        let body = self
+            .expect_status(
+                post(
+                    &self.http,
+                    &self.url(ns, "pods"),
+                    ADMIN,
+                    &pod_obj(ns, "gp", &[FIN], &[]),
+                )
+                .await,
+                201,
+                "gamma pod",
+            )
+            .await;
+        self.see_rv(rv_of(&body));
+        // Let the observer see the ConfigMap before it disappears.
+        self.observer.drain(&self.http, &self.base).await;
+
+        let term = self
+            .expect_status(
+                auth(self.http.delete(format!("{ns_url}/{ns}")), ADMIN)
+                    .send()
+                    .await
+                    .unwrap(),
+                200,
+                "delete gamma",
+            )
+            .await;
+        assert_eq!(term["status"]["phase"], "Terminating", "{}", self.ctx());
+        self.model.cms.remove(&(ns.to_owned(), "g".to_owned()));
+        self.expect_status(
+            post(
+                &self.http,
+                &self.url(ns, "configmaps"),
+                ADMIN,
+                &cm_obj(ns, "late", &[], &[]),
+            )
+            .await,
+            403,
+            "create in terminating namespace",
+        )
+        .await;
+        if self.rng.chance(50) {
+            // The drain is durable across a restart.
+            self.op_restart().await;
+        }
+        let ns_url = format!("{}/api/v1/namespaces", self.base);
+        self.expect_status(
+            get(&self.http, &format!("{ns_url}/{ns}"), ADMIN).await,
+            200,
+            "still terminating",
+        )
+        .await;
+        let body = self
+            .expect_status(
+                patch(
+                    &self.http,
+                    &format!("{}/gp", self.url(ns, "pods")),
+                    ADMIN,
+                    MERGE,
+                    &json!({"metadata": {"finalizers": null}}),
+                )
+                .await,
+                200,
+                "release gamma pod",
+            )
+            .await;
+        self.see_rv(rv_of(&body));
+        let _ = self.cp().reconcile_facets();
+        self.model.reconcile();
+        self.expect_status(
+            get(&self.http, &format!("{ns_url}/{ns}"), ADMIN).await,
+            404,
+            "gamma gone",
+        )
+        .await;
+        assert!(
+            !self
+                .dir
+                .path()
+                .join("facets")
+                .join("ns-gamma.sqlite")
+                .exists(),
+            "{} gamma facet sqlite survived the cascade",
+            self.ctx()
+        );
+        // Every RV allocated by the cascade is above everything seen so far.
+        let current = self.cp().store().current_rv().value();
+        assert!(current >= self.model.max_rv);
+        self.model.max_rv = current;
+        self.ns_cascades += 1;
+    }
+
     async fn op_restart(&mut self) {
         let srv = self.srv.take().unwrap();
         srv.shutdown().await;
@@ -852,17 +1104,21 @@ async fn run_seed(seed: u64, steps: usize) {
         gone_checks: 0,
         unloaded_deletes: 0,
         aborts: 0,
+        traps: 0,
+        cm_deletes: 0,
+        ns_cascades: 0,
+        crash_windows: 0,
         pending_burst: None,
         lag_verified: 0,
     };
     // Force every chaos class at least once, then random.
-    let forced = [9usize, 10, 11, 12, 13, 8];
+    let forced = [9usize, 10, 11, 12, 14, 15, 16, 17, 8];
     for step in 0..steps {
         h.step = step;
         let op = if step % 20 == 19 {
             forced[(step / 20) % forced.len()]
         } else {
-            h.rng.below(14)
+            h.rng.below(18)
         };
         match op {
             0 | 1 => h.op_create_cm().await,
@@ -877,6 +1133,10 @@ async fn run_seed(seed: u64, steps: usize) {
             10 => h.op_lag_burst().await,
             11 => h.op_unloaded_facet_delete(),
             12 => h.op_restart().await,
+            14 => h.op_delete_cm().await,
+            15 => h.op_trap(),
+            16 => h.op_crash_after_finalizer_write().await,
+            17 => h.op_namespace_cascade().await,
             _ => h.op_reconcile(),
         }
         h.check_invariants().await;
@@ -888,6 +1148,44 @@ async fn run_seed(seed: u64, steps: usize) {
     h.op_reconcile();
     h.op_restart().await;
     h.check_invariants().await;
+    // Only deletes still blocked by a Finalizer may remain queued (P3: MarkDeleting is
+    // retained until physical deletion) — release them and everything must converge.
+    {
+        let pending = h.cp().pending_intents().to_vec();
+        for intent in &pending {
+            match intent {
+                coracle_ports::FacetIntent::MarkDeleting { name, .. } => {
+                    let m = h.model.pods.get(name.as_str()).cloned().unwrap_or_default();
+                    assert!(
+                        m.exists && m.deleting && m.has_finalizer,
+                        "[seed {seed}] unexpected retained delete for {name}: {m:?}"
+                    );
+                }
+                other => panic!("[seed {seed}] unexpected pending intent {other:?}"),
+            }
+        }
+    }
+    for name in POD_NAMES {
+        if h.model
+            .pods
+            .get(name)
+            .is_some_and(|p| p.exists && p.has_finalizer)
+        {
+            let resp = patch(
+                &h.http,
+                &format!("{}/{name}", h.url("alpha", "pods")),
+                ADMIN,
+                MERGE,
+                &json!({"metadata": {"finalizers": null}}),
+            )
+            .await;
+            let body = h.expect_status(resp, 200, "final finalizer release").await;
+            h.see_rv(rv_of(&body));
+            h.model.pods.get_mut(name).unwrap().has_finalizer = false;
+        }
+    }
+    h.op_reconcile();
+    h.check_invariants().await;
     assert!(
         h.cp().pending_intents().is_empty(),
         "[seed {seed}] intents must fully converge once the facet is alive"
@@ -898,10 +1196,18 @@ async fn run_seed(seed: u64, steps: usize) {
         .values()
         .all(|p| !p.pending_delete && !(p.deleting && !p.has_finalizer)));
     eprintln!(
-        "MBT seed {seed}: {steps} steps OK — restarts={} aborts={} lag_bursts={} lag_verified={} gone_checks={} unloaded_deletes={} relists={} frames={}",
-        h.restarts, h.aborts, h.lag_bursts, h.lag_verified, h.gone_checks, h.unloaded_deletes, h.observer.relists, h.observer.frames
+        "MBT seed {seed}: {steps} steps OK — restarts={} aborts={} lag_bursts={} lag_verified={} gone_checks={} unloaded_deletes={} traps={} cm_deletes={} ns_cascades={} crash_windows={} relists={} frames={}",
+        h.restarts, h.aborts, h.lag_bursts, h.lag_verified, h.gone_checks, h.unloaded_deletes, h.traps, h.cm_deletes, h.ns_cascades, h.crash_windows, h.observer.relists, h.observer.frames
     );
     assert!(h.restarts >= 1 && h.lag_bursts >= 1 && h.unloaded_deletes >= 1 && h.gone_checks >= 1);
+    assert!(
+        h.ns_cascades >= 1,
+        "[seed {seed}] namespace cascade never exercised"
+    );
+    assert!(
+        h.traps >= 1,
+        "[seed {seed}] guest trap recovery never exercised"
+    );
     assert!(
         h.lag_verified >= 1,
         "[seed {seed}] the Lagged replay path was never verified"
