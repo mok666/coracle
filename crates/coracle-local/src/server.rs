@@ -905,6 +905,7 @@ fn commit_update(
             let mut merged = cur;
             merged.ready = n.ready;
             merged.conditions = n.conditions;
+            merged.wire_status_json = n.wire_status_json;
             merged.meta.resource_version = expected;
             Ok(cp.update_cas_as(
                 caller,
@@ -918,6 +919,7 @@ fn commit_update(
             // The main resource never mutates status (Kubernetes subresource semantics).
             n.ready = cur.ready;
             n.conditions = cur.conditions;
+            n.wire_status_json = cur.wire_status_json;
             Ok(cp.update_cas_as(caller, verb, None, KubeObject::Node(n), expected)?)
         }
         (KubeObject::Lease(_), KubeObject::Lease(l), None) if ns == "kube-node-lease" => {

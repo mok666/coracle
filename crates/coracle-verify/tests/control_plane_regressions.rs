@@ -158,6 +158,7 @@ fn node(name: &str) -> KubeObject {
         meta: ObjectMeta::new(name, None),
         ready: true,
         conditions: Vec::new(),
+        wire_status_json: String::new(),
     })
 }
 
