@@ -17,26 +17,15 @@ pub struct FieldSelector {
 impl FieldSelector {
     /// Parses a comma-separated Kubernetes field selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let trimmed = input.trim_ascii();
-        if trimmed.is_empty() {
-            return Ok(Self::default());
-        }
-
-        let mut requirements = Vec::new();
-        for clause in trimmed.split(',') {
-            let clause = clause.trim_ascii();
-            if clause.is_empty() {
-                return Err(ApiError::Invalid {
-                    reason: "empty clause in fieldSelector".to_owned(),
-                });
-            }
-            let req = parse_pair(clause, "fieldSelector")?;
-            requirements.push(FieldRequirement {
-                field: req.0,
-                value: req.1,
-                negated: req.2,
-            });
-        }
+        let pairs = parse_selector_clauses(input)?;
+        let requirements = pairs
+            .into_iter()
+            .map(|(field, value, negated)| FieldRequirement {
+                field,
+                value,
+                negated,
+            })
+            .collect();
         Ok(Self { requirements })
     }
 
@@ -81,26 +70,15 @@ pub struct LabelSelector {
 impl LabelSelector {
     /// Parses a comma-separated Kubernetes label selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let trimmed = input.trim_ascii();
-        if trimmed.is_empty() {
-            return Ok(Self::default());
-        }
-
-        let mut requirements = Vec::new();
-        for clause in trimmed.split(',') {
-            let clause = clause.trim_ascii();
-            if clause.is_empty() {
-                return Err(ApiError::Invalid {
-                    reason: "empty clause in labelSelector".to_owned(),
-                });
-            }
-            let req = parse_pair(clause, "labelSelector")?;
-            requirements.push(LabelRequirement {
-                key: req.0,
-                value: req.1,
-                negated: req.2,
-            });
-        }
+        let pairs = parse_selector_clauses(input)?;
+        let requirements = pairs
+            .into_iter()
+            .map(|(key, value, negated)| LabelRequirement {
+                key,
+                value,
+                negated,
+            })
+            .collect();
         Ok(Self { requirements })
     }
 
@@ -119,39 +97,100 @@ impl LabelSelector {
     }
 }
 
-fn parse_pair(clause: &str, kind: &str) -> Result<(String, String, bool), ApiError> {
-    if let Some((lhs, rhs)) = clause.split_once("!=") {
-        let k = lhs.trim_ascii();
-        let v = rhs.trim_ascii();
-        if k.is_empty() {
-            return Err(ApiError::Invalid {
-                reason: format!("empty key in {kind}"),
-            });
-        }
-        return Ok((k.to_owned(), v.to_owned(), true));
+/// Panic-free ASCII byte-index selector parser.
+///
+/// Uses direct ASCII byte scanning (safe UTF-8 boundaries since `,`, `!`, `=` are single-byte
+/// ASCII) rather than `StrSearcher`/`memchr` so bounded model checking (Kani/CBMC) verifies
+/// arbitrary symbolic inputs cleanly and quickly.
+fn parse_selector_clauses(input: &str) -> Result<Vec<(String, String, bool)>, ApiError> {
+    let trimmed = input.trim_ascii();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
     }
-    if let Some((lhs, rhs)) = clause.split_once("==") {
-        let k = lhs.trim_ascii();
-        let v = rhs.trim_ascii();
-        if k.is_empty() {
-            return Err(ApiError::Invalid {
-                reason: format!("empty key in {kind}"),
-            });
+
+    let bytes = trimmed.as_bytes();
+    let mut results = Vec::new();
+    let mut start = 0usize;
+    let mut idx = 0usize;
+
+    while idx <= bytes.len() {
+        let at_end = idx == bytes.len();
+        let is_comma = !at_end && bytes[idx] == b',';
+        if at_end || is_comma {
+            let Some(clause) = trimmed.get(start..idx) else {
+                return Err(ApiError::Invalid {
+                    reason: "invalid selector slice".to_owned(),
+                });
+            };
+            let clause = clause.trim_ascii();
+            if clause.is_empty() {
+                return Err(ApiError::Invalid {
+                    reason: "empty clause in selector".to_owned(),
+                });
+            }
+            results.push(parse_pair(clause)?);
+            start = idx.saturating_add(1);
         }
-        return Ok((k.to_owned(), v.to_owned(), false));
+        idx = idx.saturating_add(1);
     }
-    if let Some((lhs, rhs)) = clause.split_once('=') {
-        let k = lhs.trim_ascii();
-        let v = rhs.trim_ascii();
-        if k.is_empty() {
-            return Err(ApiError::Invalid {
-                reason: format!("empty key in {kind}"),
-            });
+
+    Ok(results)
+}
+
+fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
+    let bytes = clause.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!' && bytes.get(i.saturating_add(1)) == Some(&b'=') {
+            let Some(lhs) = clause.get(..i) else {
+                return Err(ApiError::Invalid {
+                    reason: "invalid selector key".to_owned(),
+                });
+            };
+            let Some(rhs) = clause.get(i.saturating_add(2)..) else {
+                return Err(ApiError::Invalid {
+                    reason: "invalid selector value".to_owned(),
+                });
+            };
+            let k = lhs.trim_ascii();
+            let v = rhs.trim_ascii();
+            if k.is_empty() {
+                return Err(ApiError::Invalid {
+                    reason: "empty key in selector".to_owned(),
+                });
+            }
+            return Ok((k.to_owned(), v.to_owned(), true));
         }
-        return Ok((k.to_owned(), v.to_owned(), false));
+        if bytes[i] == b'=' {
+            let val_start = if bytes.get(i.saturating_add(1)) == Some(&b'=') {
+                i.saturating_add(2)
+            } else {
+                i.saturating_add(1)
+            };
+            let Some(lhs) = clause.get(..i) else {
+                return Err(ApiError::Invalid {
+                    reason: "invalid selector key".to_owned(),
+                });
+            };
+            let Some(rhs) = clause.get(val_start..) else {
+                return Err(ApiError::Invalid {
+                    reason: "invalid selector value".to_owned(),
+                });
+            };
+            let k = lhs.trim_ascii();
+            let v = rhs.trim_ascii();
+            if k.is_empty() {
+                return Err(ApiError::Invalid {
+                    reason: "empty key in selector".to_owned(),
+                });
+            }
+            return Ok((k.to_owned(), v.to_owned(), false));
+        }
+        i = i.saturating_add(1);
     }
+
     Err(ApiError::Invalid {
-        reason: format!("missing operator in {kind}"),
+        reason: "missing operator in selector".to_owned(),
     })
 }
 
