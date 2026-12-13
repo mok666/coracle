@@ -717,6 +717,11 @@ async fn pod_spec_is_preserved_losslessly_for_kubelet() {
         "metadata": {"name": "web", "namespace": "default"},
         "spec": {"containers": [container], "restartPolicy": "Never", "dnsPolicy": "ClusterFirst"}
     });
+    // Every field the client sent is kept; kube-apiserver's container defaults are added.
+    let mut expected = container.clone();
+    expected["imagePullPolicy"] = json!("IfNotPresent");
+    expected["terminationMessagePath"] = json!("/dev/termination-log");
+    expected["terminationMessagePolicy"] = json!("File");
     let w = get(&http, &format!("{base}{PODS}?watch=true"), ADMIN).await;
     let mut reader = WatchReader::new(w);
     let created = json_of(
@@ -725,14 +730,14 @@ async fn pod_spec_is_preserved_losslessly_for_kubelet() {
         "pod",
     )
     .await;
-    assert_eq!(created["spec"]["containers"][0], container);
+    assert_eq!(created["spec"]["containers"][0], expected);
     let got = json_of(
         get(&http, &format!("{base}{PODS}/web"), ADMIN).await,
         200,
         "get",
     )
     .await;
-    assert_eq!(got["spec"]["containers"][0], container);
+    assert_eq!(got["spec"]["containers"][0], expected);
     assert_eq!(got["spec"]["restartPolicy"], "Never");
     let list = json_of(
         get(&http, &format!("{base}{PODS}"), ADMIN).await,
@@ -748,7 +753,7 @@ async fn pod_spec_is_preserved_losslessly_for_kubelet() {
         e["type"] == "ADDED"
     })
     .await;
-    assert_eq!(ev["object"]["spec"]["containers"][0], container);
+    assert_eq!(ev["object"]["spec"]["containers"][0], expected);
     // A label PATCH leaves the spec intact.
     let patched = json_of(
         patch(
@@ -763,7 +768,7 @@ async fn pod_spec_is_preserved_losslessly_for_kubelet() {
         "patch",
     )
     .await;
-    assert_eq!(patched["spec"]["containers"][0], container);
+    assert_eq!(patched["spec"]["containers"][0], expected);
     srv.shutdown().await;
 }
 
