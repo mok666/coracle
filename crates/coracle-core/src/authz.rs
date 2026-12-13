@@ -59,10 +59,7 @@ impl Authorizer {
             }
         }
         Err(ApiError::Forbidden {
-            reason: format!(
-                "RBAC denied {:?} on {:?} (fail-closed)",
-                req.verb, req.resource
-            ),
+            reason: "RBAC denied (fail-closed)".to_owned(),
         })
     }
 }
@@ -91,7 +88,7 @@ fn authorize_node(
                 return Ok(());
             }
             Err(ApiError::Forbidden {
-                reason: format!("NodeRestriction: node '{node_name}' may only access its own Node"),
+                reason: "NodeRestriction: node may only access its own Node".to_owned(),
             })
         }
         ResourceKind::Lease => {
@@ -104,9 +101,7 @@ fn authorize_node(
                 return Ok(());
             }
             Err(ApiError::Forbidden {
-                reason: format!(
-                    "NodeRestriction: node '{node_name}' may only access its own Lease"
-                ),
+                reason: "NodeRestriction: node may only access its own Lease".to_owned(),
             })
         }
         ResourceKind::Pod => match req.verb {
@@ -125,9 +120,8 @@ fn authorize_node(
                     Ok(())
                 } else {
                     Err(ApiError::Forbidden {
-                        reason: format!(
-                            "NodeRestriction: node '{node_name}' cannot watch pods on another node"
-                        ),
+                        reason: "NodeRestriction: node cannot watch pods on another node"
+                            .to_owned(),
                     })
                 }
             }
@@ -146,9 +140,7 @@ fn authorize_node(
                     Ok(())
                 } else {
                     Err(ApiError::Forbidden {
-                        reason: format!(
-                            "NodeRestriction: pod '{pod_name}' is not bound to node '{node_name}'"
-                        ),
+                        reason: "NodeRestriction: pod is not bound to this node".to_owned(),
                     })
                 }
             }
@@ -176,9 +168,8 @@ fn authorize_node(
                 Ok(())
             } else {
                 Err(ApiError::Forbidden {
-                    reason: format!(
-                        "NodeRestriction: secret '{secret_name}' is not referenced by any Pod on node '{node_name}'"
-                    ),
+                    reason: "NodeRestriction: secret is not referenced by any Pod on this node"
+                        .to_owned(),
                 })
             }
         }
@@ -202,9 +193,8 @@ fn authorize_node(
                 Ok(())
             } else {
                 Err(ApiError::Forbidden {
-                    reason: format!(
-                        "NodeRestriction: ConfigMap '{cm_name}' is not referenced by any Pod on node '{node_name}'"
-                    ),
+                    reason: "NodeRestriction: ConfigMap is not referenced by any Pod on this node"
+                        .to_owned(),
                 })
             }
         }
@@ -227,7 +217,7 @@ fn authorize_node(
             }
         }
         ResourceKind::Namespace | ResourceKind::ServiceAccount => Err(ApiError::Forbidden {
-            reason: format!("NodeRestriction: nodes cannot access {:?}", req.resource),
+            reason: "NodeRestriction: resource access denied".to_owned(),
         }),
     }
 }
