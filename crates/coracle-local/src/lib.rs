@@ -6,18 +6,18 @@
 //! `coracle-wasm` (`wasm32-unknown-unknown`) binary with independent per-facet
 //! SQLite files (`facets/<name>.sqlite`).
 
-pub mod auth;
+/// Shared I/O-free REST boundary (also compiled into the Adapter 1 `wasm32` binary).
+pub use coracle_api::{auth, patch, wire};
+
 pub mod clock;
 pub mod config;
 pub mod data_dir_lock;
 pub mod kubeconfig;
-pub mod patch;
 pub mod server;
 pub mod sqlite_store;
 pub mod tls;
 pub mod wasm_facet;
 pub mod watch_bus;
-pub mod wire;
 
 pub use auth::StaticTokenAuthenticator;
 pub use clock::{ClockMode, RuntimeClock};

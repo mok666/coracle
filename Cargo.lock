@@ -244,6 +244,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "coracle-api"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "coracle-core",
+ "coracle-ports",
+ "form_urlencoded",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "coracle-core"
 version = "0.1.0"
 dependencies = [
@@ -259,6 +271,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "coracle-api",
  "coracle-core",
  "coracle-ports",
  "coracle-wasm",

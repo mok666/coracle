@@ -2,6 +2,7 @@
 members = [
     "crates/coracle-ports",
     "crates/coracle-core",
+    "crates/coracle-api",
     "crates/coracle-wasm",
     "crates/coracle-local",
     "crates/coracle-verify",
@@ -31,6 +32,7 @@ unimplemented = "warn"
 [workspace.dependencies]
 coracle-ports = { path = "crates/coracle-ports" }
 coracle-core = { path = "crates/coracle-core" }
+coracle-api = { path = "crates/coracle-api" }
 coracle-wasm = { path = "crates/coracle-wasm" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
