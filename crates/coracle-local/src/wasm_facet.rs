@@ -508,6 +508,7 @@ fn kind_str(kind: ResourceKind) -> &'static str {
         ResourceKind::Secret => "Secret",
         ResourceKind::Service => "Service",
         ResourceKind::ServiceAccount => "ServiceAccount",
+        ResourceKind::CsiNode => "CSINode",
     }
 }
 

@@ -12,9 +12,9 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use coracle_ports::{
-    ApiError, ConfigMap, Event, KubeObject, Lease, Namespace, Node, NodeCondition, ObjectMeta, Pod,
-    PodPhase, PodSpec, ResourceKind, ResourceVersion, Secret, SecretData, Service, ServiceAccount,
-    WatchEvent, WatchEventKind,
+    ApiError, ConfigMap, CsiNode, Event, KubeObject, Lease, Namespace, Node, NodeCondition,
+    ObjectMeta, Pod, PodPhase, PodSpec, ResourceKind, ResourceVersion, Secret, SecretData, Service,
+    ServiceAccount, WatchEvent, WatchEventKind,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -226,6 +226,14 @@ pub const RESOURCES: &[ResourceDef] = &[
         api_version: "coordination.k8s.io/v1",
         namespaced: true,
         verbs: RWD,
+    },
+    ResourceDef {
+        kind: ResourceKind::CsiNode,
+        kind_name: "CSINode",
+        plural: "csinodes",
+        api_version: "storage.k8s.io/v1",
+        namespaced: false,
+        verbs: RW,
     },
 ];
 
@@ -591,6 +599,13 @@ pub fn encode_object(obj: &KubeObject) -> Value {
             );
             out.insert("reason".into(), json!(ev.reason));
             out.insert("message".into(), json!(ev.message));
+        }
+        KubeObject::CsiNode(csi) => {
+            let spec = serde_json::from_str::<Value>(&csi.spec_json)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({ "drivers": [] }));
+            out.insert("spec".into(), spec);
         }
     }
     Value::Object(out)
@@ -1013,6 +1028,25 @@ pub fn decode_object(expected: ResourceKind, v: &Value) -> Result<KubeObject, Ht
             })
         }
         ResourceKind::ServiceAccount => KubeObject::ServiceAccount(ServiceAccount { meta }),
+        ResourceKind::CsiNode => {
+            let spec = match m.get("spec") {
+                None | Some(Value::Null) => json!({ "drivers": [] }),
+                Some(v @ Value::Object(spec)) => {
+                    match spec.get("drivers") {
+                        None | Some(Value::Null | Value::Array(_)) => {}
+                        Some(_) => {
+                            return Err(HttpError::bad_request("spec.drivers must be a list"));
+                        }
+                    }
+                    v.clone()
+                }
+                Some(_) => return Err(HttpError::bad_request("spec must be an object")),
+            };
+            KubeObject::CsiNode(CsiNode {
+                meta,
+                spec_json: spec.to_string(),
+            })
+        }
         ResourceKind::Event => {
             let involved = opt_obj(m, "involvedObject")?;
             let involved_kind = involved

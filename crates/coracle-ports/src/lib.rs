@@ -16,7 +16,7 @@ pub use ports::{
     WatchBusPort,
 };
 pub use types::{
-    ConfigMap, DiscoveryDocument, Event, FacetId, KubeObject, Lease, Namespace, Node,
+    ConfigMap, CsiNode, DiscoveryDocument, Event, FacetId, KubeObject, Lease, Namespace, Node,
     NodeCondition, ObjectList, ObjectMeta, Pod, PodPhase, PodSpec, ResourceKey, ResourceKind,
     ResourceVersion, Secret, SecretData, Service, ServiceAccount, WatchBatch, WatchEvent,
     WatchEventKind, WatchOptions,

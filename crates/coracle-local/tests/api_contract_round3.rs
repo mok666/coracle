@@ -446,3 +446,103 @@ async fn heartbeat_lease_finalizer_release_completes_deletion() {
     .await;
     srv.shutdown().await;
 }
+
+/// A real kubelet exits unless it can initialize its `storage.k8s.io/v1` CSINode: the
+/// group is discoverable, a Node creates / reads / updates only the CSINode carrying its
+/// own name (NodeRestriction), and `spec.drivers` round-trips losslessly.
+#[tokio::test]
+async fn kubelet_manages_only_its_own_csinode() {
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(config(dir.path()), &http).await;
+    let groups = json_of(
+        get(&http, &format!("{base}/apis"), NODE_A).await,
+        200,
+        "apis",
+    )
+    .await;
+    assert!(
+        groups["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "storage.k8s.io"),
+        "{groups}"
+    );
+    let res = json_of(
+        get(&http, &format!("{base}/apis/storage.k8s.io/v1"), NODE_A).await,
+        200,
+        "storage discovery",
+    )
+    .await;
+    assert_eq!(res["resources"][0]["name"], "csinodes", "{res}");
+
+    let coll = format!("{base}/apis/storage.k8s.io/v1/csinodes");
+    let csi = |name: &str| {
+        json!({
+            "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
+            "metadata": {"name": name,
+                "annotations": {"storage.alpha.kubernetes.io/migrated-plugins": ""}},
+            "spec": {"drivers": []},
+        })
+    };
+    let created = json_of(
+        post(&http, &coll, NODE_A, &csi("node-a")).await,
+        201,
+        "create own",
+    )
+    .await;
+    assert_eq!(created["kind"], "CSINode");
+    let mut cur = json_of(
+        get(&http, &format!("{coll}/node-a"), NODE_A).await,
+        200,
+        "get own",
+    )
+    .await;
+    cur["spec"]["drivers"] =
+        json!([{"name": "csi.example.com", "nodeID": "node-a", "topologyKeys": null}]);
+    let updated = json_of(
+        put(&http, &format!("{coll}/node-a"), NODE_A, &cur).await,
+        200,
+        "update own",
+    )
+    .await;
+    assert_eq!(
+        updated["spec"]["drivers"][0]["name"], "csi.example.com",
+        "{updated}"
+    );
+    assert_eq!(
+        updated["spec"]["drivers"][0]["nodeID"], "node-a",
+        "{updated}"
+    );
+
+    // Another Node's CSINode, a listing, and a malformed spec are refused.
+    json_of(
+        post(&http, &coll, NODE_A, &csi("node-b")).await,
+        403,
+        "create other",
+    )
+    .await;
+    json_of(
+        post(&http, &coll, ADMIN, &csi("node-b")).await,
+        201,
+        "admin creates node-b",
+    )
+    .await;
+    json_of(
+        get(&http, &format!("{coll}/node-b"), NODE_A).await,
+        403,
+        "get other",
+    )
+    .await;
+    json_of(get(&http, &coll, NODE_A).await, 403, "list").await;
+    let mut bad = csi("node-c");
+    bad["spec"]["drivers"] = json!("x");
+    json_of(
+        post(&http, &coll, ADMIN, &bad).await,
+        400,
+        "drivers not a list",
+    )
+    .await;
+    srv.shutdown().await;
+}
