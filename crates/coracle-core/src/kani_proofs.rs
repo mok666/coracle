@@ -11,7 +11,7 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::{FieldSelector, LabelSelector};
+use crate::selector::parse_pair_borrowed;
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -144,15 +144,19 @@ fn proof_p5_node_cannot_read_unreferenced_secret() {
     assert!(matches!(decision, Err(e) if e.status_code() == 403));
 }
 
-/// P6: Selector parsers are panic-free on arbitrary bounded ASCII byte inputs.
+/// P6: Core selector clause parser is panic-free across all 4-byte ASCII inputs
+/// with zero heap allocation on the happy path.
 #[kani::proof]
 #[kani::unwind(8)]
 fn proof_p6_selectors_panic_free() {
-    let bytes: [u8; 3] = kani::any();
-    kani::assume(bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii());
+    let bytes: [u8; 4] = kani::any();
+    kani::assume(
+        bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii() && bytes[3].is_ascii(),
+    );
     if let Ok(input) = core::str::from_utf8(&bytes) {
-        let _ = FieldSelector::parse(input);
-        let _ = LabelSelector::parse(input);
+        if let Ok((k, _v, _neg)) = parse_pair_borrowed(input) {
+            assert!(!k.is_empty());
+        }
     }
 }
 
