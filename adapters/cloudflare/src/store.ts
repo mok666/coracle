@@ -52,6 +52,7 @@ export function migrate(sql: SqlStorage): void {
       alive INTEGER NOT NULL,
       abort_count INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS facets_down ON facets (alive) WHERE alive = 0;
     CREATE TABLE IF NOT EXISTS outbox (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       ns TEXT NOT NULL,
@@ -212,11 +213,26 @@ export function deferPendingIntents(sql: SqlStorage, now: number): void {
  * - the next delivery attempt of an undelivered outbox entry.
  * Each MIN is answered from an index.
  */
-export function nextDeadline(sql: SqlStorage, now: number): number | null {
+/**
+ * Records that the controllers have run at `now`: every Lease that had expired by then
+ * has been handled (its Node marked NotReady), so it no longer arms the alarm.
+ */
+export function markLeasesSwept(sql: SqlStorage, now: number): void {
+  sql.exec("INSERT OR REPLACE INTO meta_kv (key, value) VALUES ('lease_swept_at', ?)", now);
+}
+
+export function nextDeadline(sql: SqlStorage): number | null {
+  // Leases that expired after the last controller run are still due (even if `now` is
+  // already past them), so a request arriving between the expiry and the alarm firing
+  // cannot disarm the dead-man switch.
+  const swept =
+    sql
+      .exec<{ value: number }>("SELECT value FROM meta_kv WHERE key = 'lease_swept_at'")
+      .toArray()[0]?.value ?? 0;
   const lease = sql
     .exec<{ t: number | null }>(
       "SELECT MIN(expires_at) AS t FROM objects WHERE expires_at IS NOT NULL AND expires_at >= ?",
-      now,
+      swept,
     )
     .one().t;
   const intent = sql
