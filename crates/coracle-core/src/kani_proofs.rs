@@ -161,25 +161,34 @@ fn proof_p6_selectors_panic_free() {
     }
 }
 
-/// Symbolic token alphabet for the selector harness: every selector operator and separator,
-/// ASCII whitespace, an ASCII identifier byte and 2-byte / 3-byte UTF-8 scalars (so multi-byte
-/// boundaries next to `,` / `=` / `!=` are explored).
-const SELECTOR_TOKENS: [&str; 8] = ["a", ",", "=", "!", " ", "\u{e9}", "\u{65e5}", "=="];
+/// Symbolic token alphabet for the selector harness: every selector operator byte and
+/// separator (`==` and `!=` arise from two tokens), ASCII whitespace, an ASCII identifier
+/// byte and 2-byte / 3-byte UTF-8 scalars (so multi-byte boundaries next to `,` / `=` /
+/// `!=` are explored).
+const SELECTOR_TOKENS: [&str; 7] = ["a", ",", "=", "!", " ", "\u{e9}", "\u{65e5}"];
+/// Tokens concatenated per input. Three already reach multi-clause inputs (`a,a`), every
+/// operator form (`a=a`, `a==`, `a!=`) and multi-byte scalars adjacent to separators
+/// (`\u{65e5}=a`), while keeping the CBMC formula small enough for the per-PR CI gate
+/// (four tokens did not finish within the 15-minute job budget).
+const SELECTOR_TOKEN_COUNT: usize = 3;
+/// Longest token in bytes (the 3-byte UTF-8 scalar).
+const SELECTOR_TOKEN_MAX_BYTES: usize = 3;
 
 /// P6: The selector clause visitor behind the public `FieldSelector::parse` /
 /// `LabelSelector::parse` (the entry points reached from untrusted `fieldSelector` /
-/// `labelSelector` query strings) is panic-free on every concatenation of four symbolic
-/// tokens — multi-clause inputs (`a=a,a`), every operator form, whitespace trimming, empty
-/// clauses, missing operators and multi-byte UTF-8 adjacent to separators — and every
-/// accepted clause has a non-empty key whose slices lie inside the input. The public
-/// parsers add only `to_owned` + `push` on top of this visitor.
+/// `labelSelector` query strings) is panic-free on every concatenation of
+/// [`SELECTOR_TOKEN_COUNT`] symbolic tokens — multi-clause inputs, every operator form,
+/// whitespace trimming, empty clauses, missing operators and multi-byte UTF-8 adjacent to
+/// separators — and every accepted clause has a non-empty key whose slices lie inside the
+/// input. The public parsers add only `to_owned` + `push` on top of this visitor.
 #[kani::proof]
-#[kani::unwind(14)]
+#[kani::unwind(11)]
+#[kani::solver(cadical)]
 fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
-    let mut buf = [0u8; 12];
+    let mut buf = [0u8; SELECTOR_TOKEN_COUNT * SELECTOR_TOKEN_MAX_BYTES];
     let mut len = 0usize;
     let mut t = 0usize;
-    while t < 4 {
+    while t < SELECTOR_TOKEN_COUNT {
         let choice: usize = kani::any();
         kani::assume(choice < SELECTOR_TOKENS.len());
         let tok = SELECTOR_TOKENS[choice].as_bytes();
@@ -204,7 +213,7 @@ fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
         assert!(v_off + v.len() <= input.len());
         clauses += 1;
     });
-    assert!(clauses <= 4);
+    assert!(clauses <= SELECTOR_TOKEN_COUNT);
 }
 
 /// P6: Non-interference proof — `SecretData` Debug/Display output is completely
