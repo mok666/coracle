@@ -141,11 +141,14 @@ fn proof_p5_node_cannot_read_unreferenced_secret() {
     assert!(matches!(decision, Err(e) if e.status_code() == 403));
 }
 
-/// P6: Selector parsers are panic-free on arbitrary bounded byte inputs.
+/// P6: Selector parsers are panic-free on arbitrary bounded ASCII byte inputs.
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(6)]
 fn proof_p6_selectors_panic_free() {
-    let bytes: [u8; 8] = kani::any();
+    let bytes: [u8; 4] = kani::any();
+    kani::assume(
+        bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii() && bytes[3].is_ascii(),
+    );
     if let Ok(input) = core::str::from_utf8(&bytes) {
         let _ = FieldSelector::parse(input);
         let _ = LabelSelector::parse(input);

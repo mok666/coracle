@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync",
 axum = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 bytes = "1"
 tempfile = "3"
