@@ -34,8 +34,9 @@ Every change to core protocol or state transitions must keep the 5-layer stack c
 4. **`proptest` (Rust)**: Randomized property-based testing of CAS, Watch resume, and **P7** (dual-adapter equivalence).
 5. **BDD E2E (Scenarios 1–6)**: Real `kubelet` outbound HTTPS lifecycle and DO/Facets <-> Standalone Wasmtime (`wasmtime` + per-facet SQLite) parity.
 
-## 4. Documentation & Diagram Conventions
+## 4. Documentation, PR Language & Diagram Conventions
 
+- **PR / Comment / Design Doc / Report Language (Owner Rule)**: All Pull Request titles, PR descriptions, PR review comments, design documents (`docs/plans/` and `docs/adr/`), and coordinator completion reports for `mok666/coracle` MUST be written in **Japanese**.
 - **Japanese Design Docs (`docs/plans/`)**: Follow structured technical writing (clear h1 document type, 1–2 sentence purpose right under h1, `[toc]`, YAML frontmatter, visual/table balance, natural readable Japanese).
-- **ADRs (`docs/adr/`)**: Record architectural trade-offs and rejected alternatives concisely.
+- **ADRs (`docs/adr/`)**: Record architectural trade-offs and rejected alternatives concisely in Japanese (existing Phase 0 English ADRs remain valid; all new ADRs and updates use Japanese).
 - **Diagrams (`docs/artifact/`)**: Author draw.io embedded SVGs (`*.drawio.svg`, valid XML/mxfile, no embedded rasters) AND always export a high-resolution PNG (`--scale 2 --border 16`) for GitHub PR and README rendering. Visually inspect exported PNGs for clipping or overlap before committing.

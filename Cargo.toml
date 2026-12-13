@@ -3,6 +3,7 @@ members = [
     "crates/coracle-ports",
     "crates/coracle-core",
     "crates/coracle-wasm",
+    "crates/coracle-local",
     "crates/coracle-verify",
 ]
 resolver = "2"
@@ -30,7 +31,17 @@ unimplemented = "warn"
 [workspace.dependencies]
 coracle-ports = { path = "crates/coracle-ports" }
 coracle-core = { path = "crates/coracle-core" }
+coracle-wasm = { path = "crates/coracle-wasm" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 proptest = "1"
 stateright = "0.31"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+axum = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+bytes = "1"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }

@@ -1,0 +1,155 @@
+name: Coracle CI (DCO, Rust, Wasm32, Kani, TLA+ TLC)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dco:
+    name: DCO (Signed-off-by)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Signed-off-by trailer on all PR commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="origin/${{ github.base_ref }}..HEAD"
+          else
+            RANGE="HEAD~1..HEAD"
+          fi
+          echo "Checking DCO across range: $RANGE"
+          missing=0
+          for sha in $(git rev-list --no-merges "$RANGE"); do
+            msg=$(git log -1 --format=%B "$sha")
+            if ! grep -Eq '^Signed-off-by: .+ <.+@.+>$' <<< "$msg"; then
+              echo "ERROR: commit $sha is missing a valid Signed-off-by trailer"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All commits carry valid DCO Signed-off-by trailers."
+
+  rust-gates:
+    name: Rust Gates (fmt, clippy, wasm32, BDD, proptest, stateright, Standalone E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with rustfmt, clippy, and wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build vendor-neutral coracle-wasm (wasm32-unknown-unknown release)
+        run: cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
+
+      - name: Verify wasm32 check for coracle-ports, coracle-core, and coracle-wasm
+        run: cargo check --target wasm32-unknown-unknown -p coracle-ports -p coracle-core -p coracle-wasm
+
+      - name: Verify zero-I/O dependency tree for coracle-core (Invariant P7)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree -p coracle-core --edges normal --prefix none)
+          echo "$tree"
+          if echo "$tree" | grep -E '^(tokio|axum|rusqlite|wasmtime|reqwest|worker|hyper)\b'; then
+            echo "ERROR: forbidden I/O or runtime dependency detected in coracle-core!"
+            exit 1
+          fi
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace test suite (Unit, BDD, proptest, stateright, Standalone Wasmtime E2E)
+        run: cargo test --workspace -- --nocapture
+
+  kani:
+    name: Kani Bounded Model Checking (P1, P5, P6)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Kani verifier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-v1
+
+      - name: Install and setup Kani
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+          fi
+          cargo kani setup
+
+      - name: Run all Kani proof harnesses in coracle-core
+        run: cargo kani -p coracle-core
+
+  tla-tlc:
+    name: TLA+ TLC Model Checking (P1, P2, P3, P4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download tla2tools.jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+
+      - name: Model-check CoracleControlPlane.tla with TLC
+        run: |
+          java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
+            -workers auto \
+            -deadlock \
+            -config spec/tla/CoracleControlPlane.cfg \
+            spec/tla/CoracleControlPlane.tla
