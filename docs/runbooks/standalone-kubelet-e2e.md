@@ -45,7 +45,7 @@ flowchart LR
 | トークンファイルの記述 | 識別子 | 認可 |
 |---|---|---|
 | グループ`system:masters` | `ClusterAdmin` | 全操作 |
-| 利用者`system:node:<name>` | `Node(<name>)` | `NodeRestriction`(自ノードのNode・Lease、束縛Podのstatus更新、参照Secretの取得のみ) |
+| 利用者`system:node:<name>` | `Node(<name>)` | `NodeRestriction`(自ノードのNode・Lease、`metadata.name=<name>`で絞ったNodeのLIST/Watch、束縛Podのstatus更新、参照Secret・ConfigMapの取得のみ) |
 | 利用者`system:serviceaccount:<ns>:<name>` | `ServiceAccount` | RBAC |
 | その他 | `User` | RBAC |
 
@@ -123,6 +123,8 @@ sudo kubelet \
 | ヘルスチェック | `curl -s --cacert coracle-data/tls/ca.crt https://127.0.0.1:6443/healthz` | `ok`が返る |
 | Node登録とReady | `curl --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer ${ADMIN_TOKEN}" https://127.0.0.1:6443/api/v1/nodes/worker-1` | `Ready`条件が`True` |
 | Leaseの更新 | 同じ方法で`/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-1`を2回取る | `spec.renewTime`が約10秒ごとに進む |
+| 匿名の拒否 | `curl --cacert coracle-data/tls/ca.crt https://127.0.0.1:6443/api/v1/nodes` | `403`(匿名は認可で拒否) |
+| Node informer | kubeletのログに`failed to list *v1.Node`が出ない | `fieldSelector=metadata.name=worker-1`のLIST/Watchが通る |
 | 固定資格の拒否 | `curl --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer admin" https://127.0.0.1:6443/api/v1/nodes` | `401`(`Status`、`reason: Unauthorized`) |
 | 子Facet SQLite分離 | 管理者で`POST /api/v1/namespaces`(`metadata.name: e2e`)の後に`ls ./coracle-data/facets/` | `ns-e2e.sqlite`が作られる |
 

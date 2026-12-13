@@ -409,6 +409,61 @@ async fn redteam_path_traversal_is_rejected_without_fs_escape() {
     srv.shutdown().await;
 }
 
+/// The kubelet's Node informer lists and watches `fieldSelector=metadata.name=<self>`.
+/// NodeRestriction allows exactly that, and the conjunction never leaks another Node
+/// (`metadata.name=node-a,metadata.name=node-b` matches nothing).
+#[tokio::test]
+async fn redteam_node_informer_sees_only_its_own_node() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let list: Value = {
+        let resp = get(
+            &http,
+            &format!("{base}/api/v1/nodes?fieldSelector=metadata.name%3Dnode-a"),
+            NODE_A,
+        )
+        .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.json().await.unwrap()
+    };
+    let names: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["node-a"]);
+    let both: Value = get(
+        &http,
+        &format!(
+            "{base}/api/v1/nodes?fieldSelector=metadata.name%3Dnode-a%2Cmetadata.name%3Dnode-b"
+        ),
+        NODE_A,
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(both["items"].as_array().unwrap().len(), 0, "{both}");
+    // The watch starts with the snapshot of its own Node only.
+    let resp = get(
+        &http,
+        &format!(
+            "{base}/api/v1/nodes?watch=true&fieldSelector=metadata.name%3Dnode-a&timeoutSeconds=1"
+        ),
+        NODE_A,
+    )
+    .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("\"node-a\""), "{body}");
+    assert!(!body.contains("\"node-b\""), "{body}");
+    srv.shutdown().await;
+}
+
 /// NodeRestriction: node-a against node-b's Node, Lease, Pod and unreferenced Secrets,
 /// plus a spec mutation that would self-grant Secret access.
 #[tokio::test]
@@ -536,6 +591,24 @@ async fn redteam_node_restriction_cross_node_attacks_are_403() {
         ),
         ("GET", "/api/v1/namespaces/default/secrets".into(), None),
         ("GET", "/api/v1/pods".into(), None),
+        // Node list/watch: only a positive metadata.name=<self> selector is allowed.
+        ("GET", "/api/v1/nodes".into(), None),
+        ("GET", "/api/v1/nodes?watch=true".into(), None),
+        (
+            "GET",
+            "/api/v1/nodes?fieldSelector=metadata.name%3Dnode-b".into(),
+            None,
+        ),
+        (
+            "GET",
+            "/api/v1/nodes?watch=true&fieldSelector=metadata.name%3Dnode-b".into(),
+            None,
+        ),
+        (
+            "GET",
+            "/api/v1/nodes?fieldSelector=metadata.name%21%3Dnode-a".into(),
+            None,
+        ),
         (
             "GET",
             "/api/v1/pods?fieldSelector=spec.nodeName%3Dnode-b".into(),
