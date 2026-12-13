@@ -17,14 +17,14 @@ pub struct FieldSelector {
 impl FieldSelector {
     /// Parses a comma-separated Kubernetes field selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let trimmed = input.trim();
+        let trimmed = input.trim_ascii();
         if trimmed.is_empty() {
             return Ok(Self::default());
         }
 
         let mut requirements = Vec::new();
         for clause in trimmed.split(',') {
-            let clause = clause.trim();
+            let clause = clause.trim_ascii();
             if clause.is_empty() {
                 return Err(ApiError::Invalid {
                     reason: "empty clause in fieldSelector".to_owned(),
@@ -81,14 +81,14 @@ pub struct LabelSelector {
 impl LabelSelector {
     /// Parses a comma-separated Kubernetes label selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let trimmed = input.trim();
+        let trimmed = input.trim_ascii();
         if trimmed.is_empty() {
             return Ok(Self::default());
         }
 
         let mut requirements = Vec::new();
         for clause in trimmed.split(',') {
-            let clause = clause.trim();
+            let clause = clause.trim_ascii();
             if clause.is_empty() {
                 return Err(ApiError::Invalid {
                     reason: "empty clause in labelSelector".to_owned(),
@@ -121,8 +121,8 @@ impl LabelSelector {
 
 fn parse_pair(clause: &str, kind: &str) -> Result<(String, String, bool), ApiError> {
     if let Some((lhs, rhs)) = clause.split_once("!=") {
-        let k = lhs.trim();
-        let v = rhs.trim();
+        let k = lhs.trim_ascii();
+        let v = rhs.trim_ascii();
         if k.is_empty() {
             return Err(ApiError::Invalid {
                 reason: format!("empty key in {kind}"),
@@ -131,8 +131,8 @@ fn parse_pair(clause: &str, kind: &str) -> Result<(String, String, bool), ApiErr
         return Ok((k.to_owned(), v.to_owned(), true));
     }
     if let Some((lhs, rhs)) = clause.split_once("==") {
-        let k = lhs.trim();
-        let v = rhs.trim();
+        let k = lhs.trim_ascii();
+        let v = rhs.trim_ascii();
         if k.is_empty() {
             return Err(ApiError::Invalid {
                 reason: format!("empty key in {kind}"),
@@ -141,8 +141,8 @@ fn parse_pair(clause: &str, kind: &str) -> Result<(String, String, bool), ApiErr
         return Ok((k.to_owned(), v.to_owned(), false));
     }
     if let Some((lhs, rhs)) = clause.split_once('=') {
-        let k = lhs.trim();
-        let v = rhs.trim();
+        let k = lhs.trim_ascii();
+        let v = rhs.trim_ascii();
         if k.is_empty() {
             return Err(ApiError::Invalid {
                 reason: format!("empty key in {kind}"),

@@ -78,11 +78,7 @@ pub fn check_cas(
         Ok(())
     } else {
         Err(ApiError::Conflict {
-            message: format!(
-                "resourceVersion mismatch: expected {}, current {}",
-                expected_rv.value(),
-                current_rv.value()
-            ),
+            message: "resourceVersion mismatch (CAS conflict)".to_owned(),
             current_rv: Some(current_rv),
         })
     }
