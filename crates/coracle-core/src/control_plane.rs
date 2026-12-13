@@ -173,9 +173,20 @@ where
         &self.store
     }
 
+    /// Mutable access for an adapter that drains its store's write journal (Adapter 1's
+    /// Cluster DO). Writing objects through it would bypass every core invariant.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
     #[must_use]
     pub const fn watch_bus(&self) -> &W {
         &self.watch_bus
+    }
+
+    /// Mutable access for an adapter that fans fresh events out to its own streams.
+    pub fn watch_bus_mut(&mut self) -> &mut W {
+        &mut self.watch_bus
     }
 
     #[must_use]

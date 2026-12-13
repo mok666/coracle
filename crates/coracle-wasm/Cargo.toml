@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 coracle-ports.workspace = true
 coracle-core.workspace = true
+coracle-api.workspace = true
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 
