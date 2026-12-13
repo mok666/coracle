@@ -276,3 +276,53 @@ async fn finalizer_removal_keeps_the_stored_order() {
     assert_eq!(released["metadata"]["finalizers"], json!(keep));
     srv.shutdown().await;
 }
+
+/// The kubelet admits Pods against the `allocatable` it reads back from the API server:
+/// the reported Node status (capacity, allocatable, addresses, nodeInfo) round-trips
+/// through create and the `status` subresource, while the core keeps owning the
+/// conditions and the main resource cannot rewrite status.
+#[tokio::test]
+async fn node_status_capacity_round_trips_for_kubelet_admission() {
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(config(dir.path()), &http).await;
+    let mut node = node_obj("node-a");
+    node["status"] = json!({
+        "capacity": {"cpu": "4", "memory": "16Gi", "pods": "110"},
+        "allocatable": {"cpu": "4", "memory": "15Gi", "pods": "110"},
+        "addresses": [{"type": "InternalIP", "address": "10.0.0.5"}],
+        "nodeInfo": {"kubeletVersion": "v1.34.0"},
+        "conditions": [{"type": "Ready", "status": "False"}]
+    });
+    let created = json_of(
+        post(&http, &format!("{base}/api/v1/nodes"), NODE_A, &node).await,
+        201,
+        "register",
+    )
+    .await;
+    assert_eq!(created["status"]["allocatable"]["pods"], "110");
+    let item = format!("{base}/api/v1/nodes/node-a");
+    // kubelet-style strategic-merge status PATCH changes allocatable only.
+    let patched = json_of(
+        patch(
+            &http,
+            &format!("{item}/status"),
+            NODE_A,
+            STRATEGIC,
+            &json!({"status": {"allocatable": {"pods": "100"}}}),
+        )
+        .await,
+        200,
+        "status patch",
+    )
+    .await;
+    assert_eq!(patched["status"]["allocatable"]["pods"], "100");
+    assert_eq!(patched["status"]["capacity"]["pods"], "110");
+    assert_eq!(patched["status"]["nodeInfo"]["kubeletVersion"], "v1.34.0");
+    // The main resource never mutates status.
+    let mut cur = json_of(get(&http, &item, ADMIN).await, 200, "get").await;
+    cur["status"]["allocatable"]["pods"] = json!("0");
+    let put_back = json_of(put(&http, &item, ADMIN, &cur).await, 200, "put").await;
+    assert_eq!(put_back["status"]["allocatable"]["pods"], "100");
+    srv.shutdown().await;
+}

@@ -157,6 +157,7 @@ proptest! {
                 meta: ObjectMeta::new("n1", None),
                 ready: true,
                 conditions: Vec::new(),
+                wire_status_json: String::new(),
             })).unwrap();
             cp.renew_lease(&node1, "n1", 15_000).unwrap();
         }

@@ -497,13 +497,22 @@ pub fn encode_object(obj: &KubeObject) -> Value {
             out.insert("status".into(), json!({ "phase": ns.phase }));
         }
         KubeObject::Node(node) => {
+            // Start from the kubelet's full status, then overlay the core-owned conditions.
+            let mut status = serde_json::from_str::<Value>(&node.wire_status_json)
+                .ok()
+                .and_then(|v| match v {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let conditions: Vec<Value> = node
                 .conditions
                 .iter()
                 .map(|c| json!({ "type": c.condition_type, "status": c.status }))
                 .collect();
+            status.insert("conditions".into(), Value::Array(conditions));
             out.insert("spec".into(), json!({}));
-            out.insert("status".into(), json!({ "conditions": conditions }));
+            out.insert("status".into(), Value::Object(status));
         }
         KubeObject::Lease(lease) => {
             let secs = lease.lease_duration_ms / 1000;
@@ -941,7 +950,14 @@ pub fn decode_object(expected: ResourceKind, v: &Value) -> Result<KubeObject, Ht
         }
         ResourceKind::Node => {
             let mut conditions = Vec::new();
+            let mut wire_status_json = String::new();
             if let Some(status) = opt_obj(m, "status")? {
+                let mut opaque = status.clone();
+                opaque.remove("conditions");
+                if !opaque.is_empty() {
+                    wire_status_json = serde_json::to_string(&opaque)
+                        .map_err(|_| HttpError::bad_request("status is not serializable"))?;
+                }
                 for c in opt_array(status, "conditions")? {
                     let c = as_obj(c, "status.conditions[]")?;
                     let ty = opt_str(c, "type")?.ok_or_else(|| {
@@ -961,6 +977,7 @@ pub fn decode_object(expected: ResourceKind, v: &Value) -> Result<KubeObject, Ht
                 meta,
                 ready,
                 conditions,
+                wire_status_json,
             })
         }
         ResourceKind::Lease => {

@@ -156,6 +156,12 @@ pub struct Node {
     pub meta: ObjectMeta,
     pub ready: bool,
     pub conditions: Vec<NodeCondition>,
+    /// The wire-format `status` (JSON) last reported by the kubelet, *without* the
+    /// core-owned `conditions`: `capacity`, `allocatable`, `addresses`, `nodeInfo`, ...
+    /// The kubelet admits Pods against the `allocatable` it reads back from the API
+    /// server, so dropping it would make every Pod fail admission (`OutOfpods`).
+    #[serde(default)]
+    pub wire_status_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
