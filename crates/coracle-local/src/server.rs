@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use axum::Router;
 use coracle_core::{
-    check_cas, is_dns_label, project_watch_event, ControlPlane, DeleteOutcome, FieldSelector,
-    LabelSelector,
+    check_cas, is_dns_label, project_watch_event, ControlPlane, DeleteOutcome, DeletePreconditions,
+    FieldSelector, LabelSelector,
 };
 use coracle_ports::{
     ApiError, CallerIdentity, FacetId, FacetSupervisorPort, KubeObject, Pod, ResourceKey,
@@ -63,12 +63,54 @@ pub struct StandaloneRuntime {
     pub cp: Arc<Mutex<StandaloneControlPlane>>,
     auth: Arc<StaticTokenAuthenticator>,
     shutdown: watch::Receiver<bool>,
+    /// Exclusive ownership of the data directory. Declared after `cp`, so it is released
+    /// only once the last runtime handle (and with it every SQLite store) is gone.
+    _data_dir_lock: Arc<DataDirLock>,
+}
+
+/// OS-level exclusive lock on `<data-dir>/.coracle.lock`, held for the runtime's lifetime.
+///
+/// Two Supervisors on one data directory would allocate the same resourceVersions from
+/// separate caches and overwrite each other's reconciliation snapshots, so a second
+/// process is refused *before* it opens (let alone replays) any state.
+#[derive(Debug)]
+struct DataDirLock {
+    _file: std::fs::File,
+}
+
+impl DataDirLock {
+    fn acquire(data_dir: &std::path::Path) -> Result<Self, ApiError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| startup_err("cannot create the data directory", e))?;
+        let path = data_dir.join(".coracle.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| startup_err("cannot open the data directory lock", e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(ApiError::Invalid {
+                reason: format!(
+                    "data directory {} is already in use by another coracle-local process",
+                    data_dir.display()
+                ),
+            }),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(startup_err("cannot lock the data directory", e))
+            }
+        }
+    }
 }
 
 /// Handle to a running `coracle-local` TCP server instance.
 #[derive(Debug)]
 pub struct RunningServer {
     local_addr: SocketAddr,
+    /// CA certificate (PEM) clients must trust; `None` for loopback plain HTTP.
+    ca_pem: Option<String>,
     runtime: StandaloneRuntime,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -80,9 +122,21 @@ impl RunningServer {
         self.local_addr
     }
 
+    /// `https://ADDR` for the TLS endpoint, `http://ADDR` for loopback plain HTTP.
     #[must_use]
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.local_addr)
+        let scheme = if self.ca_pem.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}", self.local_addr)
+    }
+
+    /// CA certificate (PEM) that signs the TLS endpoint's certificate.
+    #[must_use]
+    pub fn ca_pem(&self) -> Option<&str> {
+        self.ca_pem.as_deref()
     }
 
     #[must_use]
@@ -120,12 +174,43 @@ fn startup_err(context: &str, e: impl core::fmt::Display) -> ApiError {
 /// persisted RV (pre-restart cursors get `410 Gone`), and pending Parent intents
 /// (`MarkDeleting`, `FinalizeDelete`, `BindPod`) are reloaded and replayed.
 pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, ApiError> {
+    // Configuration errors are reported before any state is opened or any port bound.
+    if config.controller_interval == Some(Duration::ZERO) {
+        return Err(ApiError::Invalid {
+            reason: "controller_interval must be positive (use None to disable controllers)"
+                .to_owned(),
+        });
+    }
+    if config.tls.is_none() && !config.bind_addr.ip().is_loopback() {
+        return Err(ApiError::Invalid {
+            reason: format!(
+                "refusing plain HTTP on non-loopback address {}: bearer tokens would cross \
+                 the network in cleartext; configure TLS",
+                config.bind_addr
+            ),
+        });
+    }
+    let tls_acceptor = match &config.tls {
+        Some(material) => Some(tokio_rustls::TlsAcceptor::from(
+            material
+                .server_config()
+                .map_err(|e| startup_err("invalid TLS configuration", e))?,
+        )),
+        None => None,
+    };
+    let ca_pem = config.tls.as_ref().map(|m| m.ca_pem.clone());
+    // Exclusive data-directory ownership is taken before any store is opened/replayed.
+    let data_dir_lock = Arc::new(DataDirLock::acquire(&config.data_dir)?);
+
     let cluster_db = config.data_dir.join("cluster.sqlite");
     let facets_dir = config.data_dir.join("facets");
 
     let store = SqliteClusterStore::open(&cluster_db)?;
-    let mut watch_bus =
-        BroadcastWatchBus::with_limits(config.watch_history_limit, config.watch_broadcast_capacity);
+    let mut watch_bus = BroadcastWatchBus::with_byte_limit(
+        config.watch_history_limit,
+        config.watch_history_byte_limit,
+        config.watch_broadcast_capacity,
+    );
     watch_bus.set_floor(store.current_rv());
     let facets = WasmtimeFacetSupervisor::new(
         &facets_dir,
@@ -156,6 +241,7 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
         cp: Arc::new(Mutex::new(cp)),
         auth: Arc::new(config.authenticator),
         shutdown: shutdown_rx,
+        _data_dir_lock: data_dir_lock,
     };
 
     let router = build_router(runtime.clone(), config.max_request_body_bytes);
@@ -170,6 +256,7 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
     tasks.push(tokio::spawn(serve_connections(
         listener,
         router,
+        tls_acceptor,
         runtime.shutdown.clone(),
     )));
     if let Some(interval) = config.controller_interval {
@@ -178,6 +265,7 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
 
     Ok(RunningServer {
         local_addr,
+        ca_pem,
         runtime,
         shutdown_tx,
         tasks,
@@ -198,12 +286,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 async fn serve_connections(
     listener: TcpListener,
     router: Router,
+    tls: Option<tokio_rustls::TlsAcceptor>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::service::TowerToHyperService;
-
     let (close_tx, close_rx) = watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
     loop {
@@ -214,17 +299,19 @@ async fn serve_connections(
                 let Ok((stream, _)) = accepted else {
                     continue;
                 };
-                let svc = TowerToHyperService::new(router.clone());
-                let mut close = close_rx.clone();
+                let router = router.clone();
+                let close = close_rx.clone();
+                let tls = tls.clone();
                 conns.spawn(async move {
-                    let builder = Builder::new(TokioExecutor::new());
-                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = conn.as_mut() => {}
-                        () = wait_shutdown(&mut close) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
+                    match tls {
+                        None => serve_one(stream, router, close).await,
+                        Some(acceptor) => {
+                            // A peer that never completes the handshake cannot pin a task.
+                            let handshake =
+                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
+                            if let Ok(Ok(tls_stream)) = handshake.await {
+                                serve_one(tls_stream, router, close).await;
+                            }
                         }
                     }
                 });
@@ -240,6 +327,32 @@ async fn serve_connections(
     if drained.is_err() {
         conns.abort_all();
         while conns.join_next().await.is_some() {}
+    }
+}
+
+/// Upper bound for a TLS handshake on an accepted connection.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serves HTTP/1.1 + HTTP/2 on one (plain or TLS) connection until it ends or `close`
+/// asks for a graceful shutdown.
+async fn serve_one<IO>(io: IO, router: Router, mut close: watch::Receiver<bool>)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::service::TowerToHyperService;
+
+    let svc = TowerToHyperService::new(router);
+    let builder = Builder::new(TokioExecutor::new());
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        () = wait_shutdown(&mut close) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
     }
 }
 
@@ -312,8 +425,11 @@ fn item_routes(
         );
         if sub.is_none() && d.verbs.contains(&"delete") {
             r = r.delete(
-                move |State(rt): Rt, h: HeaderMap, Path((ns, name)): Path<(String, String)>| async move {
-                    handle_delete(&rt, &h, d, Some(ns), name)
+                move |State(rt): Rt,
+                      h: HeaderMap,
+                      Path((ns, name)): Path<(String, String)>,
+                      body: Bytes| async move {
+                    handle_delete(&rt, &h, d, Some(ns), name, &body)
                 },
             );
         }
@@ -336,8 +452,8 @@ fn item_routes(
         );
         if sub.is_none() && d.verbs.contains(&"delete") {
             r = r.delete(
-                move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>| async move {
-                    handle_delete(&rt, &h, d, None, name)
+                move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>, body: Bytes| async move {
+                    handle_delete(&rt, &h, d, None, name, &body)
                 },
             );
         }
@@ -844,15 +960,11 @@ fn update_pod(
     let other_changes = normalized != cur;
 
     if !removed.is_empty() && !added && !other_changes {
-        // Finalizer removal: CAS chain through the core so the last removal enqueues
-        // the durable FinalizeDelete intent (P3).
-        let mut rv = expected;
-        let mut last = cur;
-        for f in &removed {
-            last = cp.remove_pod_finalizer_as(caller, verb, ns, name, f, rv)?;
-            rv = last.meta.resource_version;
-        }
-        return Ok(KubeObject::Pod(last));
+        // Finalizer removal: one atomic core CAS write for every removed Finalizer; the
+        // last removal on a terminating Pod enqueues the durable FinalizeDelete (P3).
+        return Ok(KubeObject::Pod(cp.remove_pod_finalizers_as(
+            caller, verb, ns, name, &removed, expected,
+        )?));
     }
     if !other_changes && !added {
         // No-op update still honours the CAS precondition.
@@ -885,36 +997,90 @@ fn handle_delete(
     d: &'static ResourceDef,
     ns: Option<String>,
     name: String,
+    body: &[u8],
 ) -> Response {
     let result = (|| -> Result<Response, HttpError> {
         let caller = authenticate(rt, headers)?;
         validate_scope(ns.as_deref(), Some(&name))?;
+        let preconditions = parse_delete_options(body)?;
         let mut cp = lock_cp(rt)?;
         let key = key_for(d, ns.as_deref(), &name);
-        Ok(match cp.delete_object(&caller, &key)? {
-            DeleteOutcome::Deleted(Some(obj)) | DeleteOutcome::Terminating(obj) => {
-                json_response(StatusCode::OK, &encode_object(&obj))
-            }
-            DeleteOutcome::Deleted(None) => json_response(
-                StatusCode::OK,
-                &json!({
-                    "kind": "Status", "apiVersion": "v1", "metadata": {},
-                    "status": "Success", "code": 200,
-                    "details": { "name": name, "kind": d.plural },
-                }),
-            ),
-            DeleteOutcome::Accepted(rv) => json_response(
-                StatusCode::ACCEPTED,
-                &json!({
-                    "kind": "Status", "apiVersion": "v1", "metadata": {},
-                    "status": "Success", "code": 202,
-                    "message": "deletion intent persisted; the Child Facet is restarting",
-                    "details": { "name": name, "kind": d.plural, "resourceVersion": rv.value().to_string() },
-                }),
-            ),
-        })
+        Ok(
+            match cp.delete_object_with(&caller, &key, &preconditions)? {
+                DeleteOutcome::Deleted(Some(obj)) | DeleteOutcome::Terminating(obj) => {
+                    json_response(StatusCode::OK, &encode_object(&obj))
+                }
+                DeleteOutcome::Deleted(None) => json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "kind": "Status", "apiVersion": "v1", "metadata": {},
+                        "status": "Success", "code": 200,
+                        "details": { "name": name, "kind": d.plural },
+                    }),
+                ),
+                DeleteOutcome::Accepted(rv) => json_response(
+                    StatusCode::ACCEPTED,
+                    &json!({
+                        "kind": "Status", "apiVersion": "v1", "metadata": {},
+                        "status": "Success", "code": 202,
+                        "message": "deletion intent persisted; the Child Facet is restarting",
+                        "details": { "name": name, "kind": d.plural, "resourceVersion": rv.value().to_string() },
+                    }),
+                ),
+            },
+        )
     })();
     result.unwrap_or_else(|e| error_response(&e))
+}
+
+/// Parses an optional `meta/v1` `DeleteOptions` body into the core's preconditions.
+///
+/// An empty body is an unconditional delete. `preconditions.uid` and
+/// `preconditions.resourceVersion` are enforced by the core under the same lock as the
+/// delete itself (`409 Conflict` on mismatch). Malformed bodies are `400`.
+fn parse_delete_options(body: &[u8]) -> Result<DeletePreconditions, HttpError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(DeletePreconditions::default());
+    }
+    let v = parse_body(body)?;
+    let Value::Object(opts) = &v else {
+        return Err(HttpError::bad_request(
+            "DeleteOptions must be a JSON object",
+        ));
+    };
+    if let Some(kind) = opts.get("kind") {
+        if kind != "DeleteOptions" {
+            return Err(HttpError::bad_request(
+                "request body must be a DeleteOptions",
+            ));
+        }
+    }
+    let mut out = DeletePreconditions::default();
+    match opts.get("preconditions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(pre)) => {
+            match pre.get("uid") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(uid)) => out.uid = Some(uid.clone()),
+                Some(_) => {
+                    return Err(HttpError::bad_request("preconditions.uid must be a string"))
+                }
+            }
+            match pre.get("resourceVersion") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(rv)) => out.resource_version = parse_rv(rv)?,
+                Some(_) => {
+                    return Err(HttpError::bad_request(
+                        "preconditions.resourceVersion must be a string",
+                    ))
+                }
+            }
+        }
+        Some(_) => {
+            return Err(HttpError::bad_request("preconditions must be an object"));
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -980,7 +1146,9 @@ fn handle_list_or_watch(
         if flag(q, "watch") {
             return start_watch(rt, caller, d, ns, params);
         }
+        let rv_match = non_empty(q, "resourceVersionMatch");
         let cp = lock_cp(rt)?;
+        check_list_rv(params.rv, rv_match.as_deref(), cp.store().current_rv())?;
         let list = cp.list(
             &caller,
             d.kind,
@@ -994,6 +1162,63 @@ fn handle_list_or_watch(
         ))
     })();
     result.unwrap_or_else(|e| error_response(&e))
+}
+
+/// LIST `resourceVersion` / `resourceVersionMatch` semantics for a store that serves
+/// only its latest state:
+/// - unset or `0`: latest state (any freshness).
+/// - `NotOlderThan` (or no match with a non-zero RV): latest state, provided the store
+///   has reached the requested RV — otherwise `504` (`ResourceVersionTooLarge`) instead
+///   of a snapshot older than the client already observed.
+/// - `Exact`: only the current RV can be served exactly; older is `410`, newer `504`.
+/// - any other match mode, or a match mode without `resourceVersion`: `400`.
+fn check_list_rv(
+    rv: Option<ResourceVersion>,
+    rv_match: Option<&str>,
+    current: ResourceVersion,
+) -> Result<(), HttpError> {
+    let requested = rv.unwrap_or(ResourceVersion::ZERO);
+    let too_large = || -> HttpError {
+        ApiError::TooLargeResourceVersion {
+            requested_rv: requested,
+            current_rv: current,
+        }
+        .into()
+    };
+    match rv_match {
+        None | Some("NotOlderThan") => {
+            if rv_match.is_some() && rv.is_none() {
+                return Err(HttpError::bad_request(
+                    "resourceVersionMatch requires resourceVersion",
+                ));
+            }
+            if requested > current {
+                return Err(too_large());
+            }
+            Ok(())
+        }
+        Some("Exact") => {
+            if rv.is_none() || requested == ResourceVersion::ZERO {
+                return Err(HttpError::bad_request(
+                    "resourceVersionMatch=Exact requires a non-zero resourceVersion",
+                ));
+            }
+            if requested > current {
+                return Err(too_large());
+            }
+            if requested < current {
+                return Err(ApiError::Gone {
+                    compacted_rv: current,
+                    requested_rv: requested,
+                }
+                .into());
+            }
+            Ok(())
+        }
+        Some(other) => Err(HttpError::bad_request(format!(
+            "unsupported resourceVersionMatch {other:?} (supported: NotOlderThan, Exact)"
+        ))),
+    }
 }
 
 fn frame(v: &Value) -> Bytes {
@@ -1102,11 +1327,18 @@ impl WatchPump {
     /// Sends one frame. Returns `false` once the client is gone *or* the server is
     /// shutting down: a client that stopped reading (full TCP + frame buffer) can never
     /// block graceful shutdown.
+    ///
+    /// The stream's absolute `timeoutSeconds` deadline also bounds a pending send, so a
+    /// client that stops reading can never keep the stream (and its subscription) alive
+    /// past its deadline — during the initial snapshot, lag replay, live delivery or
+    /// bookmarks alike.
     async fn send(&self, v: &Value) -> bool {
         let mut shutdown = self.rt.shutdown.clone();
+        let deadline = self.params.deadline;
         tokio::select! {
             r = self.tx.send(Ok(frame(v))) => r.is_ok(),
             () = wait_shutdown(&mut shutdown) => false,
+            () = sleep_until_opt(deadline) => false,
         }
     }
 
@@ -1190,12 +1422,7 @@ impl WatchPump {
                 // task, its broadcast subscription and the runtime handle immediately,
                 // even when no matching event would ever reach `send`.
                 () = self.tx.closed() => return,
-                () = async {
-                    match deadline {
-                        Some(d) => tokio::time::sleep_until(d).await,
-                        None => core::future::pending::<()>().await,
-                    }
-                } => return,
+                () = sleep_until_opt(deadline) => return,
                 _ = bookmarks.tick(), if self.params.allow_bookmarks => {
                     let bm = WatchEvent {
                         kind: WatchEventKind::Bookmark,
@@ -1221,6 +1448,14 @@ impl WatchPump {
                 return;
             }
         }
+    }
+}
+
+/// Sleeps until `deadline`, or forever when there is none.
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => core::future::pending::<()>().await,
     }
 }
 

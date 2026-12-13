@@ -194,6 +194,14 @@ fn strategic_merge(
             (Some(existing @ Value::Object(_)), Value::Object(_)) => {
                 strategic_merge(existing, v, Some(k))?;
             }
+            (None | Some(Value::Null), Value::Array(items)) => {
+                // An absent list is merged as an empty one, so list-level directives
+                // (`[{"$patch": "replace"}, ...]`) behave identically whether or not the
+                // field existed before.
+                let mut list = Vec::new();
+                merge_list(k, &mut list, items)?;
+                tmap.insert(k.clone(), Value::Array(list));
+            }
             _ => {
                 let mut fresh = Value::Null;
                 strategic_merge(&mut fresh, v, Some(k))?;
@@ -311,10 +319,30 @@ fn parse_pointer(ptr: &str) -> Result<Vec<String>, HttpError> {
     let rest = ptr
         .strip_prefix('/')
         .ok_or_else(|| HttpError::bad_request("JSON pointer must start with '/'"))?;
-    Ok(rest
-        .split('/')
-        .map(|t| t.replace("~1", "/").replace("~0", "~"))
-        .collect())
+    rest.split('/').map(unescape_token).collect()
+}
+
+/// Decodes one RFC 6901 reference token: only `~0` (`~`) and `~1` (`/`) are valid
+/// escapes; any other `~` sequence is rejected (`/a~02` is the literal key `a~2`).
+fn unescape_token(tok: &str) -> Result<String, HttpError> {
+    let mut out = String::with_capacity(tok.len());
+    let mut chars = tok.chars();
+    while let Some(c) = chars.next() {
+        if c != '~' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('0') => out.push('~'),
+            Some('1') => out.push('/'),
+            _ => {
+                return Err(HttpError::bad_request(
+                    "invalid JSON pointer escape (only ~0 and ~1 are allowed)",
+                ))
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn array_index(tok: &str, len: usize, allow_end: bool) -> Result<usize, HttpError> {
@@ -412,6 +440,16 @@ fn remove(root: &mut Value, path: &[String]) -> Result<Value, HttpError> {
     }
 }
 
+/// The value an `add` at `path` would overwrite (object member that already exists);
+/// array insertion displaces nothing.
+fn displaced_by_add<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let (last, parent) = path.split_last()?;
+    match get_ref(doc, parent).ok()? {
+        Value::Object(m) => m.get(last),
+        _ => None,
+    }
+}
+
 /// Approximate serialized size of `v`, scanning at most until `limit` is exceeded
 /// (so measuring a huge value costs no more than the remaining budget).
 fn approx_size_within(v: &Value, limit: usize) -> Option<usize> {
@@ -457,14 +495,20 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
             "patched object exceeds the {MAX_PATCHED_DOC_BYTES}-byte size limit"
         ))
     };
-    // Conservative running size of the intermediate document: every value that is
-    // inserted (add/replace/copy/move) is charged *before* it is cloned or inserted.
+    // Running size of the intermediate document: every value that is inserted
+    // (add/replace/copy) is charged *before* it is cloned or inserted, and every value it
+    // displaces (replace, add over an existing key, remove) is credited back, so the limit
+    // applies to the document's real size rather than to the sum of all writes.
     let mut doc_size = approx_size_within(target, MAX_PATCHED_DOC_BYTES).ok_or_else(too_large)?;
-    let mut charge = |v: &Value| -> Result<(), HttpError> {
-        let budget = MAX_PATCHED_DOC_BYTES.saturating_sub(doc_size);
+    let charge = |doc_size: &mut usize, v: &Value| -> Result<(), HttpError> {
+        let budget = MAX_PATCHED_DOC_BYTES.saturating_sub(*doc_size);
         let size = approx_size_within(v, budget).ok_or_else(too_large)?;
-        doc_size = doc_size.saturating_add(size);
+        *doc_size = doc_size.saturating_add(size);
         Ok(())
+    };
+    let credit = |doc_size: &mut usize, v: &Value| {
+        let size = approx_size_within(v, usize::MAX).unwrap_or(usize::MAX);
+        *doc_size = doc_size.saturating_sub(size);
     };
     let mut doc = target.clone();
     for op in ops {
@@ -494,15 +538,20 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
         match name {
             "add" => {
                 let v = value()?;
-                charge(&v)?;
+                if let Some(old) = displaced_by_add(&doc, &path) {
+                    credit(&mut doc_size, old);
+                }
+                charge(&mut doc_size, &v)?;
                 add(&mut doc, &path, v)?;
             }
             "remove" => {
-                remove(&mut doc, &path)?;
+                let old = remove(&mut doc, &path)?;
+                credit(&mut doc_size, &old);
             }
             "replace" => {
                 let v = value()?;
-                charge(&v)?;
+                credit(&mut doc_size, get_ref(&doc, &path)?);
+                charge(&mut doc_size, &v)?;
                 *get_mut(&mut doc, &path)? = v;
             }
             "move" => {
@@ -516,7 +565,7 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
             "copy" => {
                 let src = get_ref(&doc, &from()?)?;
                 // Budget check happens on the borrowed source, before any clone.
-                charge(src)?;
+                charge(&mut doc_size, src)?;
                 let v = src.clone();
                 add(&mut doc, &path, v)?;
             }
@@ -664,6 +713,67 @@ mod tests {
             apply_patch(PatchKind::Json, &t, &Value::Array(too_many))
                 .unwrap_err()
                 .code,
+            413
+        );
+    }
+
+    #[test]
+    fn strategic_list_replace_on_absent_field_matches_existing_field() {
+        let p = json!({"spec": {"initContainers": [{"$patch": "replace"}, {"name": "i1"}]}});
+        let absent = apply_patch(PatchKind::Strategic, &json!({"spec": {}}), &p).unwrap();
+        let present = apply_patch(
+            PatchKind::Strategic,
+            &json!({"spec": {"initContainers": [{"name": "old"}]}}),
+            &p,
+        )
+        .unwrap();
+        assert_eq!(
+            absent,
+            json!({"spec": {"initContainers": [{"name": "i1"}]}})
+        );
+        assert_eq!(absent, present);
+    }
+
+    #[test]
+    fn json_pointer_rejects_invalid_escapes() {
+        let t = json!({});
+        let bad = json!([{"op": "add", "path": "/a~2", "value": 1}]);
+        assert_eq!(
+            apply_patch(PatchKind::Json, &t, &bad).unwrap_err().code,
+            400
+        );
+        let trailing = json!([{"op": "add", "path": "/a~", "value": 1}]);
+        assert_eq!(
+            apply_patch(PatchKind::Json, &t, &trailing)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let ok = json!([{"op": "add", "path": "/a~02", "value": 1}, {"op": "add", "path": "/b~1c", "value": 2}]);
+        assert_eq!(
+            apply_patch(PatchKind::Json, &t, &ok).unwrap(),
+            json!({"a~2": 1, "b/c": 2})
+        );
+    }
+
+    #[test]
+    fn json_patch_replace_is_charged_net_of_the_displaced_value() {
+        let big = "x".repeat(2_200_000);
+        let t = json!({"data": {"k": big}});
+        let p = json!([{"op": "replace", "path": "/data/k", "value": "y".repeat(2_200_000)}]);
+        let out = apply_patch(PatchKind::Json, &t, &p).unwrap();
+        assert_eq!(out["data"]["k"].as_str().map(str::len), Some(2_200_000));
+        // add over an existing key and remove + add are credited too.
+        let p = json!([
+            {"op": "add", "path": "/data/k", "value": "z".repeat(2_200_000)},
+            {"op": "remove", "path": "/data/k"},
+            {"op": "add", "path": "/data/k2", "value": "w".repeat(2_200_000)}
+        ]);
+        assert!(apply_patch(PatchKind::Json, &t, &p).is_ok());
+        // A genuinely growing document is still rejected (copy doubles it past 4 MiB).
+        let grow = json!([{"op": "copy", "from": "/data/k", "path": "/data/k3"}]);
+        assert_eq!(
+            apply_patch(PatchKind::Json, &t, &grow).unwrap_err().code,
             413
         );
     }

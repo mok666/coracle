@@ -1,0 +1,21 @@
+# 実 kubelet を coracle-local の Standalone 隔離ランタイムへつなぐための KubeletConfiguration。
+# docs/runbooks/standalone-kubelet-e2e.md と CI の kubelet-e2e ジョブが同じ物を使う。
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+# coracle-local の API は JSON だけを受ける(kubelet の既定は protobuf)。
+contentType: application/json
+# NodeRestriction は参照 Secret / ConfigMap の GET だけを許す。Watch 方式は使えない。
+configMapAndSecretChangeDetectionStrategy: Get
+containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
+cgroupDriver: systemd
+failSwapOn: false
+nodeStatusUpdateFrequency: 10s
+nodeLeaseDurationSeconds: 40
+# kubelet 自身の API(10250)は TokenReview / SubjectAccessReview を使わない形にする。
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: false
+authorization:
+  mode: AlwaysAllow

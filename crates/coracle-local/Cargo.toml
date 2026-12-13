@@ -23,10 +23,14 @@ bytes.workspace = true
 base64 = "0.22"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2", "service"] }
+# TLS endpoint (ring provider only: no C toolchain / cmake requirement on any platform).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-manual-roots"] }
 serde_yaml = "0.9"
 
 [lints]

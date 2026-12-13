@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use crate::auth::StaticTokenAuthenticator;
 use crate::clock::ClockMode;
-use crate::watch_bus::{DEFAULT_WATCH_BROADCAST_CAPACITY, DEFAULT_WATCH_HISTORY_LIMIT};
+use crate::tls::TlsMaterial;
+use crate::watch_bus::{
+    DEFAULT_WATCH_BROADCAST_CAPACITY, DEFAULT_WATCH_HISTORY_BYTE_LIMIT, DEFAULT_WATCH_HISTORY_LIMIT,
+};
 
 /// Default maximum request body (Kubernetes API server uses 3 MiB).
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -32,10 +35,16 @@ pub struct StandaloneConfig {
     pub controller_interval: Option<Duration>,
     /// Number of Watch events retained for resume before compaction (`410 Gone`).
     pub watch_history_limit: usize,
+    /// Upper bound on the estimated bytes retained in the Watch history (older events are
+    /// compacted; resumers below the horizon get `410 Gone`).
+    pub watch_history_byte_limit: usize,
     /// Live Watch fan-out buffer per subscriber before `Lagged` recovery kicks in.
     pub watch_broadcast_capacity: usize,
     /// Maximum accepted request body size; larger bodies receive `413`.
     pub max_request_body_bytes: usize,
+    /// TLS endpoint material. `None` serves plain HTTP, which is accepted **only on a
+    /// loopback bind address** (bearer tokens never cross a network in cleartext).
+    pub tls: Option<TlsMaterial>,
 }
 
 impl StandaloneConfig {
@@ -52,8 +61,10 @@ impl StandaloneConfig {
             clock: ClockMode::System,
             controller_interval: Some(Duration::from_secs(1)),
             watch_history_limit: DEFAULT_WATCH_HISTORY_LIMIT,
+            watch_history_byte_limit: DEFAULT_WATCH_HISTORY_BYTE_LIMIT,
             watch_broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            tls: None,
         }
     }
 

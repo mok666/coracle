@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/mok666/coracle"
-rust-version = "1.82"
+rust-version = "1.89"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -28,7 +28,7 @@ impl SqliteClusterStore {
         })?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = FULL;
              CREATE TABLE IF NOT EXISTS meta_kv (
                  key TEXT PRIMARY KEY,
                  value INTEGER NOT NULL

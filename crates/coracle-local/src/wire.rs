@@ -126,6 +126,7 @@ impl From<ApiError> for HttpError {
             ApiError::Invalid { .. } => "Invalid",
             ApiError::Overflow { .. } => "InternalError",
             ApiError::FacetUnavailable { .. } => "ServiceUnavailable",
+            ApiError::TooLargeResourceVersion { .. } => "Timeout",
         };
         Self {
             code: err.status_code(),
@@ -216,7 +217,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "events",
         api_version: "v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::Lease,
@@ -224,7 +225,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "leases",
         api_version: "coordination.k8s.io/v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
 ];
 
@@ -369,6 +370,18 @@ pub fn format_micro_time(ms: u64) -> String {
     )
 }
 
+/// Days in `month` of `year` (proleptic Gregorian, leap years included).
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) => {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// Parses an RFC 3339 UTC timestamp (`...Z`, optional fraction) into epoch milliseconds.
 pub fn parse_time(raw: &str) -> Result<u64, HttpError> {
     let err = || HttpError::bad_request("invalid RFC 3339 timestamp");
@@ -398,7 +411,7 @@ pub fn parse_time(raw: &str) -> Result<u64, HttpError> {
         num(14..16)?,
         num(17..19)?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || s > 60 {
         return Err(err());
     }
     let mut millis = 0u64;
@@ -517,7 +530,10 @@ pub fn encode_object(obj: &KubeObject) -> Value {
                 "serviceAccountName".into(),
                 json!(pod.spec.service_account_name),
             );
-            if !spec.contains_key("containers") {
+            if pod.spec.wire_spec_json.is_empty() && !spec.contains_key("containers") {
+                // Legacy objects stored before `wire_spec_json` existed. A stored wire
+                // spec is never augmented: adding fields it does not contain would make a
+                // finalizer-only PATCH look like a spec change (422).
                 let containers: Vec<Value> = pod
                     .spec
                     .containers
@@ -684,11 +700,13 @@ fn decode_meta(m: &Map<String, Value>) -> Result<ObjectMeta, HttpError> {
         ));
     }
     out.labels = string_map(meta, "labels")?;
+    // De-duplicate in first-seen order with a set (O(n), not O(n^2) rescans).
+    let mut seen = std::collections::HashSet::new();
     for f in opt_array(meta, "finalizers")? {
         let s = f
             .as_str()
             .ok_or_else(|| HttpError::bad_request("metadata.finalizers must be strings"))?;
-        if !out.finalizers.iter().any(|x| x == s) {
+        if seen.insert(s) {
             out.finalizers.push(s.to_owned());
         }
     }
@@ -708,9 +726,90 @@ fn decode_pod_phase(raw: Option<&str>) -> Result<PodPhase, HttpError> {
     }
 }
 
-fn push_unique(v: &mut Vec<String>, s: &str) {
-    if !v.iter().any(|x| x == s) {
-        v.push(s.to_owned());
+/// Secret / ConfigMap names referenced by a Pod spec, de-duplicated in first-seen order
+/// with sets (O(n) for any number of references).
+#[derive(Default)]
+struct PodRefs {
+    secrets: Vec<String>,
+    config_maps: Vec<String>,
+    seen_secrets: std::collections::HashSet<String>,
+    seen_config_maps: std::collections::HashSet<String>,
+}
+
+impl PodRefs {
+    fn secret(&mut self, name: &str) {
+        if self.seen_secrets.insert(name.to_owned()) {
+            self.secrets.push(name.to_owned());
+        }
+    }
+
+    fn config_map(&mut self, name: &str) {
+        if self.seen_config_maps.insert(name.to_owned()) {
+            self.config_maps.push(name.to_owned());
+        }
+    }
+
+    /// `env[].valueFrom.{secretKeyRef,configMapKeyRef}` and `envFrom[]` of one container.
+    fn container(&mut self, c: &Map<String, Value>) -> Result<(), HttpError> {
+        for env in opt_array(c, "env")? {
+            let env = as_obj(env, "env[]")?;
+            if let Some(vf) = opt_obj(env, "valueFrom")? {
+                if let Some(r) = opt_obj(vf, "secretKeyRef")? {
+                    if let Some(n) = opt_str(r, "name")? {
+                        self.secret(n);
+                    }
+                }
+                if let Some(r) = opt_obj(vf, "configMapKeyRef")? {
+                    if let Some(n) = opt_str(r, "name")? {
+                        self.config_map(n);
+                    }
+                }
+            }
+        }
+        for ef in opt_array(c, "envFrom")? {
+            let ef = as_obj(ef, "envFrom[]")?;
+            if let Some(r) = opt_obj(ef, "secretRef")? {
+                if let Some(n) = opt_str(r, "name")? {
+                    self.secret(n);
+                }
+            }
+            if let Some(r) = opt_obj(ef, "configMapRef")? {
+                if let Some(n) = opt_str(r, "name")? {
+                    self.config_map(n);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `volumes[].{secret,configMap}` and `volumes[].projected.sources[].{secret,configMap}`.
+    fn volume(&mut self, vol: &Map<String, Value>) -> Result<(), HttpError> {
+        if let Some(s) = opt_obj(vol, "secret")? {
+            if let Some(n) = opt_str(s, "secretName")? {
+                self.secret(n);
+            }
+        }
+        if let Some(c) = opt_obj(vol, "configMap")? {
+            if let Some(n) = opt_str(c, "name")? {
+                self.config_map(n);
+            }
+        }
+        if let Some(p) = opt_obj(vol, "projected")? {
+            for src in opt_array(p, "sources")? {
+                let src = as_obj(src, "projected.sources[]")?;
+                if let Some(s) = opt_obj(src, "secret")? {
+                    if let Some(n) = opt_str(s, "name")? {
+                        self.secret(n);
+                    }
+                }
+                if let Some(c) = opt_obj(src, "configMap")? {
+                    if let Some(n) = opt_str(c, "name")? {
+                        self.config_map(n);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -735,60 +834,33 @@ fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpErr
     if let Some(sa) = opt_str(spec, "serviceAccountName")?.filter(|s| !s.is_empty()) {
         sa.clone_into(&mut out.service_account_name);
     }
+    // NodeRestriction references are derived from *every* delivered field that makes the
+    // kubelet fetch a Secret / ConfigMap, so the node can start what it is sent.
+    let mut refs = PodRefs::default();
     for c in opt_array(spec, "containers")? {
         let c = as_obj(c, "spec.containers[]")?;
         let name = opt_str(c, "name")?
             .ok_or_else(|| HttpError::bad_request("spec.containers[].name is required"))?;
         out.containers.push(name.to_owned());
-        // Secrets / ConfigMaps referenced through env and envFrom count for NodeRestriction.
-        for env in opt_array(c, "env")? {
-            let env = as_obj(env, "env[]")?;
-            if let Some(vf) = opt_obj(env, "valueFrom")? {
-                if let Some(r) = opt_obj(vf, "secretKeyRef")? {
-                    if let Some(n) = opt_str(r, "name")? {
-                        push_unique(&mut out.referenced_secrets, n);
-                    }
-                }
-                if let Some(r) = opt_obj(vf, "configMapKeyRef")? {
-                    if let Some(n) = opt_str(r, "name")? {
-                        push_unique(&mut out.referenced_config_maps, n);
-                    }
-                }
-            }
-        }
-        for ef in opt_array(c, "envFrom")? {
-            let ef = as_obj(ef, "envFrom[]")?;
-            if let Some(r) = opt_obj(ef, "secretRef")? {
-                if let Some(n) = opt_str(r, "name")? {
-                    push_unique(&mut out.referenced_secrets, n);
-                }
-            }
-            if let Some(r) = opt_obj(ef, "configMapRef")? {
-                if let Some(n) = opt_str(r, "name")? {
-                    push_unique(&mut out.referenced_config_maps, n);
-                }
-            }
+        refs.container(c)?;
+    }
+    for field in ["initContainers", "ephemeralContainers"] {
+        for c in opt_array(spec, field)? {
+            let c = as_obj(c, "spec.initContainers[]/ephemeralContainers[]")?;
+            refs.container(c)?;
         }
     }
     for vol in opt_array(spec, "volumes")? {
-        let vol = as_obj(vol, "spec.volumes[]")?;
-        if let Some(s) = opt_obj(vol, "secret")? {
-            if let Some(n) = opt_str(s, "secretName")? {
-                push_unique(&mut out.referenced_secrets, n);
-            }
-        }
-        if let Some(c) = opt_obj(vol, "configMap")? {
-            if let Some(n) = opt_str(c, "name")? {
-                push_unique(&mut out.referenced_config_maps, n);
-            }
-        }
+        refs.volume(as_obj(vol, "spec.volumes[]")?)?;
     }
     for ips in opt_array(spec, "imagePullSecrets")? {
         let ips = as_obj(ips, "imagePullSecrets[]")?;
         if let Some(n) = opt_str(ips, "name")? {
-            push_unique(&mut out.referenced_secrets, n);
+            refs.secret(n);
         }
     }
+    out.referenced_secrets = refs.secrets;
+    out.referenced_config_maps = refs.config_maps;
     Ok(out)
 }
 
@@ -987,6 +1059,84 @@ mod tests {
         assert_eq!(format_time(0), "1970-01-01T00:00:00Z");
         assert!(parse_time("garbage").is_err());
         assert!(parse_time("2026-13-01T00:00:00Z").is_err());
+    }
+
+    #[test]
+    fn calendar_days_are_validated_per_month() {
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-06-31T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "2024-02-29T00:00:00Z",
+            "2000-02-29T00:00:00Z",
+            "2026-01-31T23:59:59Z",
+        ] {
+            assert!(parse_time(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn pod_refs_cover_init_ephemeral_and_projected_sources() {
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {
+                "containers": [{"name": "app"}],
+                "initContainers": [{"name": "init",
+                    "env": [{"name": "A", "valueFrom": {"secretKeyRef": {"name": "init-sec", "key": "k"}}}],
+                    "envFrom": [{"configMapRef": {"name": "init-cm"}}]}],
+                "ephemeralContainers": [{"name": "dbg", "envFrom": [{"secretRef": {"name": "dbg-sec"}}]}],
+                "volumes": [{"name": "proj", "projected": {"sources": [
+                    {"secret": {"name": "proj-sec"}},
+                    {"configMap": {"name": "proj-cm"}},
+                    {"serviceAccountToken": {"path": "t"}}
+                ]}}]
+            }
+        });
+        let KubeObject::Pod(p) = decode_object(ResourceKind::Pod, &pod).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            p.spec.referenced_secrets,
+            ["init-sec", "dbg-sec", "proj-sec"]
+        );
+        assert_eq!(p.spec.referenced_config_maps, ["init-cm", "proj-cm"]);
+        assert_eq!(p.spec.containers, ["app"]);
+    }
+
+    #[test]
+    fn many_distinct_finalizers_and_refs_decode_in_first_seen_order() {
+        let finalizers: Vec<String> = (0..20_000).map(|i| format!("f/{i}")).collect();
+        let mut with_dups = finalizers.clone();
+        with_dups.extend(finalizers.iter().take(100).cloned());
+        let cm = json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "c", "namespace": "default", "finalizers": with_dups},
+        });
+        let started = std::time::Instant::now();
+        let obj = decode_object(ResourceKind::ConfigMap, &cm).unwrap();
+        assert_eq!(obj.meta().finalizers, finalizers);
+        // Linear: far below what 20k x 20k comparisons would take in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn empty_spec_pod_is_not_augmented_on_re_encode() {
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {}
+        });
+        let decoded = decode_object(ResourceKind::Pod, &pod).unwrap();
+        let encoded = encode_object(&decoded);
+        assert!(encoded["spec"].get("containers").is_none());
+        assert_eq!(decode_object(ResourceKind::Pod, &encoded).unwrap(), decoded);
     }
 
     #[test]

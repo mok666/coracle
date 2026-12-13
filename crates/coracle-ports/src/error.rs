@@ -30,6 +30,12 @@ pub enum ApiError {
     Overflow { context: String },
     /// HTTP 503 Service Unavailable — Child Facet is currently restarting (`abort()`).
     FacetUnavailable { facet: FacetId },
+    /// HTTP 504 Timeout (`ResourceVersionTooLarge`) — a LIST/Watch asked for a
+    /// `resourceVersion` the store has not reached yet; the client must retry later.
+    TooLargeResourceVersion {
+        requested_rv: ResourceVersion,
+        current_rv: ResourceVersion,
+    },
 }
 
 impl ApiError {
@@ -44,6 +50,7 @@ impl ApiError {
             Self::Invalid { .. } => 422,
             Self::Overflow { .. } => 500,
             Self::FacetUnavailable { .. } => 503,
+            Self::TooLargeResourceVersion { .. } => 504,
         }
     }
 }
@@ -89,6 +96,14 @@ impl fmt::Debug for ApiError {
                 .debug_struct("FacetUnavailable")
                 .field("facet", facet)
                 .finish(),
+            Self::TooLargeResourceVersion {
+                requested_rv,
+                current_rv,
+            } => f
+                .debug_struct("TooLargeResourceVersion")
+                .field("requested_rv", requested_rv)
+                .field("current_rv", current_rv)
+                .finish(),
         }
     }
 }
@@ -119,6 +134,15 @@ impl fmt::Display for ApiError {
             Self::FacetUnavailable { facet } => {
                 write!(f, "503 FacetUnavailable: facet {facet:?} is unavailable")
             }
+            Self::TooLargeResourceVersion {
+                requested_rv,
+                current_rv,
+            } => write!(
+                f,
+                "504 Timeout: Too large resource version: {}, current: {}",
+                requested_rv.value(),
+                current_rv.value()
+            ),
         }
     }
 }

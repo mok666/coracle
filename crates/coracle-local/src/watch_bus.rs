@@ -6,21 +6,40 @@ use tokio::sync::broadcast;
 pub const DEFAULT_WATCH_HISTORY_LIMIT: usize = 10_000;
 /// Default live fan-out buffer per subscriber before `Lagged` is reported.
 pub const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 1024;
+/// Default upper bound on the (estimated) bytes retained in the Watch history.
+pub const DEFAULT_WATCH_HISTORY_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Approximate retained size of one event: its serialized object and previous object.
+fn event_bytes(ev: &WatchEvent) -> usize {
+    let size = |o: &Option<coracle_ports::KubeObject>| {
+        o.as_ref()
+            .and_then(|o| serde_json::to_vec(o).ok())
+            .map_or(0, |v| v.len())
+    };
+    size(&ev.object)
+        .saturating_add(size(&ev.prev_object))
+        .saturating_add(64)
+}
 
 /// Causal Watch event log with a bounded retention window and compaction horizon
 /// (`410 Gone`), plus live `tokio::sync::broadcast` fan-out for chunked HTTP Watch
 /// streams (Invariant P2).
 ///
-/// - History is bounded: once more than `history_limit` events are retained, the oldest
-///   are compacted and `compacted_rv` advances, so memory and resume scans stay bounded.
+/// - History is bounded by event count (`history_limit`) **and** retained bytes
+///   (`history_byte_limit`): once either is exceeded the oldest events are compacted and
+///   `compacted_rv` advances (resumers below it get `410 Gone` and re-LIST), so memory
+///   stays bounded even for large objects with no subscriber at all.
 /// - After a process restart the history is empty; `set_floor` raises the horizon to the
 ///   persisted global RV so that pre-restart cursors receive `410 Gone` instead of a
 ///   silently incomplete stream.
 #[derive(Debug)]
 pub struct BroadcastWatchBus {
-    events: VecDeque<WatchEvent>,
+    /// Retained events with their estimated size.
+    events: VecDeque<(WatchEvent, usize)>,
+    retained_bytes: usize,
     compacted_rv: ResourceVersion,
     history_limit: usize,
+    history_byte_limit: usize,
     tx: broadcast::Sender<WatchEvent>,
 }
 
@@ -36,12 +55,43 @@ impl BroadcastWatchBus {
     /// Creates a bus retaining at most `history_limit` events with the given live buffer.
     #[must_use]
     pub fn with_limits(history_limit: usize, broadcast_capacity: usize) -> Self {
+        Self::with_byte_limit(
+            history_limit,
+            DEFAULT_WATCH_HISTORY_BYTE_LIMIT,
+            broadcast_capacity,
+        )
+    }
+
+    /// Creates a bus bounded by both event count and retained bytes.
+    #[must_use]
+    pub fn with_byte_limit(
+        history_limit: usize,
+        history_byte_limit: usize,
+        broadcast_capacity: usize,
+    ) -> Self {
         let (tx, _) = broadcast::channel(broadcast_capacity.max(1));
         Self {
             events: VecDeque::new(),
+            retained_bytes: 0,
             compacted_rv: ResourceVersion::ZERO,
             history_limit: history_limit.max(1),
+            history_byte_limit: history_byte_limit.max(1),
             tx,
+        }
+    }
+
+    /// Estimated bytes currently retained for resume.
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    fn compact_oldest(&mut self) {
+        if let Some((dropped, bytes)) = self.events.pop_front() {
+            self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+            if dropped.resource_version > self.compacted_rv {
+                self.compacted_rv = dropped.resource_version;
+            }
         }
     }
 
@@ -51,7 +101,8 @@ impl BroadcastWatchBus {
             self.compacted_rv = rv;
         }
         let floor = self.compacted_rv;
-        self.events.retain(|e| e.resource_version > floor);
+        self.events.retain(|(e, _)| e.resource_version > floor);
+        self.retained_bytes = self.events.iter().map(|(_, b)| *b).sum();
     }
 
     /// Subscribes to live Watch events published after this point.
@@ -81,13 +132,13 @@ impl Default for BroadcastWatchBus {
 
 impl WatchBusPort for BroadcastWatchBus {
     fn publish(&mut self, event: WatchEvent) -> Result<(), ApiError> {
-        self.events.push_back(event.clone());
-        while self.events.len() > self.history_limit {
-            if let Some(dropped) = self.events.pop_front() {
-                if dropped.resource_version > self.compacted_rv {
-                    self.compacted_rv = dropped.resource_version;
-                }
-            }
+        let bytes = event_bytes(&event);
+        self.events.push_back((event.clone(), bytes));
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        while self.events.len() > self.history_limit
+            || (self.retained_bytes > self.history_byte_limit && self.events.len() > 1)
+        {
+            self.compact_oldest();
         }
         let _ = self.tx.send(event);
         Ok(())
@@ -112,8 +163,8 @@ impl WatchBusPort for BroadcastWatchBus {
         Ok(self
             .events
             .iter()
-            .filter(|e| e.resource_version > from_rv)
-            .cloned()
+            .filter(|(e, _)| e.resource_version > from_rv)
+            .map(|(e, _)| e.clone())
             .collect())
     }
 }
@@ -154,6 +205,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![8, 9, 10]
         );
+    }
+
+    #[test]
+    fn byte_limit_compacts_large_history_without_subscribers() {
+        use coracle_ports::{ConfigMap, KubeObject, ObjectMeta};
+        let big = |rv: u64| {
+            let mut e = ev(rv);
+            let mut data = std::collections::BTreeMap::new();
+            data.insert("k".to_owned(), "x".repeat(10_000));
+            e.object = Some(KubeObject::ConfigMap(ConfigMap {
+                meta: ObjectMeta::new("c", Some("ns".to_owned())),
+                data,
+            }));
+            e
+        };
+        // Count limit alone would retain all 50 events (~500 KB); the byte limit keeps
+        // only what fits in ~35 KB and advances the 410 horizon accordingly.
+        let mut bus = BroadcastWatchBus::with_byte_limit(10_000, 35_000, 8);
+        for rv in 1..=50 {
+            bus.publish(big(rv)).unwrap();
+        }
+        assert!(bus.retained_bytes() <= 35_000);
+        assert!(bus.retained_len() >= 1 && bus.retained_len() <= 3);
+        let horizon = bus.compacted_rv();
+        assert_eq!(horizon.value(), 50 - bus.retained_len() as u64);
+        assert!(matches!(
+            bus.events_since(ResourceVersion::new(horizon.value() - 1)),
+            Err(ApiError::Gone { .. })
+        ));
+        assert_eq!(bus.events_since(horizon).unwrap().len(), bus.retained_len());
     }
 
     #[test]
