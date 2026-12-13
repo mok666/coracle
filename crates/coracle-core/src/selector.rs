@@ -137,7 +137,10 @@ fn parse_selector_clauses(input: &str) -> Result<Vec<(String, String, bool)>, Ap
     Ok(results)
 }
 
-fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
+/// Parses a single `key=val`, `key==val`, or `key!=val` selector clause without heap allocation.
+///
+/// Panic-free on arbitrary input (verified symbolically by Kani under Invariant P6).
+pub fn parse_pair_borrowed(clause: &str) -> Result<(&str, &str, bool), ApiError> {
     let bytes = clause.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -159,7 +162,7 @@ fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
                     reason: "empty key in selector".to_owned(),
                 });
             }
-            return Ok((k.to_owned(), v.to_owned(), true));
+            return Ok((k, v, true));
         }
         if bytes[i] == b'=' {
             let val_start = if bytes.get(i.saturating_add(1)) == Some(&b'=') {
@@ -184,7 +187,7 @@ fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
                     reason: "empty key in selector".to_owned(),
                 });
             }
-            return Ok((k.to_owned(), v.to_owned(), false));
+            return Ok((k, v, false));
         }
         i = i.saturating_add(1);
     }
@@ -192,6 +195,11 @@ fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
     Err(ApiError::Invalid {
         reason: "missing operator in selector".to_owned(),
     })
+}
+
+fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
+    let (k, v, negated) = parse_pair_borrowed(clause)?;
+    Ok((k.to_owned(), v.to_owned(), negated))
 }
 
 fn extract_field(obj: &KubeObject, field: &str) -> Option<String> {
