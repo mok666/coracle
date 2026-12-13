@@ -1,0 +1,26 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "coracle",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "CLUSTER", "class_name": "ClusterSupervisor" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ClusterSupervisor", "NamespaceFacet"] }],
+  "observability": { "enabled": true },
+  // Production: `wrangler secret put CORACLE_TOKENS` (Kubernetes static token file).
+  "env": {
+    // Local `workerd` E2E and Scenario 6 (never deployed): fixed test tokens and the
+    // test-only fault-injection API.
+    "e2e": {
+      "durable_objects": {
+        "bindings": [{ "name": "CLUSTER", "class_name": "ClusterSupervisor" }]
+      },
+      "vars": {
+        "CORACLE_TOKENS": "admin-token-0123456789,admin,1,\"system:masters\"\nnode1-token-0123456789,system:node:node-1,2,\"system:nodes\"\nnode2-token-0123456789,system:node:node-2,3,\"system:nodes\"\nalice-token-0123456789,alice,4,\"dev\"\n",
+        "CORACLE_ROLE_BINDINGS": "[{\"subject\":{\"User\":{\"username\":\"alice\",\"groups\":[\"dev\"]}},\"rules\":[{\"verbs\":[\"Get\",\"List\",\"Watch\"],\"resources\":[\"ConfigMap\"],\"namespaces\":[\"default\"]}]}]",
+        "CORACLE_ADMIN_TOKEN": "e2e-admin-token-not-for-production"
+      }
+    }
+  }
+}

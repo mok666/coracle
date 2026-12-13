@@ -90,8 +90,11 @@ fn row_of(obj: &KubeObject) -> Result<Row, ApiError> {
     let json = serde_json::to_string(obj).map_err(|e| ApiError::Invalid {
         reason: format!("failed to serialize object: {e}"),
     })?;
+    // Only Node heartbeats (`kube-node-lease`) drive the controllers' Lease expiry.
     let expires_at = match obj {
-        KubeObject::Lease(l) => l.renew_time_ms.checked_add(l.lease_duration_ms),
+        KubeObject::Lease(l) if l.meta.namespace.as_deref() == Some("kube-node-lease") => {
+            l.renew_time_ms.checked_add(l.lease_duration_ms)
+        }
         _ => None,
     };
     Ok(Row {
