@@ -849,14 +849,55 @@ pub fn canonical_wire_spec_json(pod: &Pod) -> String {
         return pod.spec.wire_spec_json.clone();
     }
     let encoded = encode_object(&KubeObject::Pod(pod.clone()));
-    let mut spec = encoded
-        .get("spec")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    spec.remove("nodeName");
-    spec.remove("serviceAccountName");
-    serde_json::to_string(&spec).unwrap_or_default()
+    let spec = encoded.get("spec").and_then(Value::as_object);
+    decode_pod_spec(spec)
+        .map(|s| s.wire_spec_json)
+        .unwrap_or_default()
+}
+
+/// kube-apiserver's Pod defaulting (`pkg/apis/core/v1/defaults.go`) for the fields a
+/// kubelet relies on being set. A real kubelet never sees an undefaulted Pod: a `nil`
+/// `securityContext`, for example, makes it build the sandbox and the containers with
+/// different user-namespace settings, and an empty `dnsPolicy` is rejected. Defaulting
+/// is idempotent, so a re-encoded spec still compares equal to the stored one.
+fn default_pod_spec(spec: &mut Map<String, Value>) {
+    let mut set = |k: &str, v: Value| {
+        spec.entry(k.to_owned()).or_insert(v);
+    };
+    set("dnsPolicy", json!("ClusterFirst"));
+    set("restartPolicy", json!("Always"));
+    set("terminationGracePeriodSeconds", json!(30));
+    set("schedulerName", json!("default-scheduler"));
+    set("securityContext", json!({}));
+    set("enableServiceLinks", json!(true));
+    for list in ["initContainers", "containers"] {
+        let Some(Value::Array(containers)) = spec.get_mut(list) else {
+            continue;
+        };
+        for c in containers.iter_mut().filter_map(Value::as_object_mut) {
+            let pull = c
+                .get("image")
+                .and_then(Value::as_str)
+                .map_or("IfNotPresent", default_image_pull_policy);
+            c.entry("imagePullPolicy").or_insert(json!(pull));
+            c.entry("terminationMessagePath")
+                .or_insert(json!("/dev/termination-log"));
+            c.entry("terminationMessagePolicy").or_insert(json!("File"));
+            c.entry("resources").or_insert(json!({}));
+        }
+    }
+}
+
+/// `Always` for an untagged or `:latest` image, `IfNotPresent` otherwise (digests too).
+fn default_image_pull_policy(image: &str) -> &'static str {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    if last.contains('@') {
+        return "IfNotPresent";
+    }
+    match last.split_once(':') {
+        Some((_, tag)) if tag != "latest" => "IfNotPresent",
+        _ => "Always",
+    }
 }
 
 fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpError> {
@@ -865,10 +906,13 @@ fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpErr
         ..PodSpec::default()
     };
     let Some(spec) = spec else {
-        // An omitted or `null` spec is the empty wire spec, exactly like `spec: {}`.
+        // An omitted or `null` spec is stored (and defaulted) exactly like `spec: {}`.
         // The empty *string* is reserved for objects stored before `wire_spec_json`
         // existed (see `canonical_wire_spec_json`).
-        "{}".clone_into(&mut out.wire_spec_json);
+        let mut empty = Map::new();
+        default_pod_spec(&mut empty);
+        out.wire_spec_json = serde_json::to_string(&empty)
+            .map_err(|_| HttpError::bad_request("spec is not serializable"))?;
         return Ok(out);
     };
     // Fields the core owns (nodeName is set only by the scheduler's bind) are kept out
@@ -876,6 +920,7 @@ fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpErr
     let mut opaque = spec.clone();
     opaque.remove("nodeName");
     opaque.remove("serviceAccountName");
+    default_pod_spec(&mut opaque);
     out.wire_spec_json = serde_json::to_string(&opaque)
         .map_err(|_| HttpError::bad_request("spec is not serializable"))?;
     out.node_name = opt_str(spec, "nodeName")?
@@ -1319,7 +1364,14 @@ mod tests {
         assert_eq!(p.spec.referenced_secrets, vec!["s1".to_owned()]);
         assert_eq!(p.spec.referenced_config_maps, vec!["c1".to_owned()]);
         let wire = encode_object(&pod);
-        assert_eq!(wire["spec"]["containers"], body["spec"]["containers"]);
+        // Every field the client sent survives; kube-apiserver defaults fill the rest.
+        for (k, v) in body["spec"]["containers"][0].as_object().unwrap() {
+            assert_eq!(&wire["spec"]["containers"][0][k], v, "{k}");
+        }
+        assert_eq!(
+            wire["spec"]["containers"][0]["imagePullPolicy"],
+            "IfNotPresent"
+        );
         assert_eq!(wire["spec"]["volumes"], body["spec"]["volumes"]);
         assert_eq!(wire["spec"]["restartPolicy"], json!("Always"));
         assert_eq!(wire["spec"]["containers"][0]["image"], json!("nginx:1.27"));
@@ -1366,5 +1418,56 @@ mod tests {
                 .code,
             400
         );
+    }
+
+    #[test]
+    fn pod_specs_get_kube_apiserver_defaults_idempotently() {
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {"containers": [
+                {"name": "a", "image": "registry.k8s.io/pause:3.10"},
+                {"name": "b", "image": "busybox"},
+                {"name": "c", "image": "example.com:5000/app:latest", "imagePullPolicy": "Never"},
+                {"name": "d", "image": "example.com/app@sha256:abc"}
+            ]}
+        });
+        let KubeObject::Pod(p) = decode_object(ResourceKind::Pod, &pod).unwrap() else {
+            unreachable!()
+        };
+        let spec: Value = serde_json::from_str(&p.spec.wire_spec_json).unwrap();
+        assert_eq!(spec["dnsPolicy"], "ClusterFirst");
+        assert_eq!(spec["restartPolicy"], "Always");
+        assert_eq!(spec["securityContext"], json!({}));
+        assert_eq!(spec["terminationGracePeriodSeconds"], 30);
+        let pulls: Vec<&str> = spec["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["imagePullPolicy"].as_str().unwrap())
+            .collect();
+        assert_eq!(pulls, ["IfNotPresent", "Always", "Never", "IfNotPresent"]);
+        assert_eq!(
+            spec["containers"][0]["terminationMessagePath"],
+            "/dev/termination-log"
+        );
+        // Re-encoding and decoding again changes nothing.
+        let again = decode_object(
+            ResourceKind::Pod,
+            &encode_object(&KubeObject::Pod(p.clone())),
+        )
+        .unwrap();
+        let KubeObject::Pod(again) = again else {
+            unreachable!()
+        };
+        assert_eq!(again.spec.wire_spec_json, p.spec.wire_spec_json);
+        // An omitted spec gets the same pod-level defaults.
+        let bare = json!({"apiVersion": "v1", "kind": "Pod",
+                          "metadata": {"name": "q", "namespace": "default"}});
+        let KubeObject::Pod(q) = decode_object(ResourceKind::Pod, &bare).unwrap() else {
+            unreachable!()
+        };
+        let spec: Value = serde_json::from_str(&q.spec.wire_spec_json).unwrap();
+        assert_eq!(spec["securityContext"], json!({}));
     }
 }
