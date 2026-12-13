@@ -1,0 +1,52 @@
+# ADR 0003: Cloudflare アダプタの効果ジャーナル、outbox、オンデマンド alarm と共有の HTTP 境界
+
+- **Status**: Accepted
+- **Date**: 2026-12-14
+- **Deciders**: `@mok666`
+- **Related**: [Plan 0001](../plans/0001-coracle-mvp-control-plane.md)、[ADR 0001](0001-functional-core-and-dual-adapters.md)、[ADR 0002](0002-formal-verification-stack.md)、[手順書](../runbooks/cloudflare-do-facets-e2e.md)
+
+## Context
+
+Phase 1c では、Adapter 2(Standalone)と同じ `wasm32` バイナリで Adapter 1(Cloudflare Workers + Durable Objects + `ctx.facets`)を作り、2 つが同じ振る舞いをすること(Scenario 6、P7)を示す必要がありました。課題は次の 4 つでした。
+
+- Phase 1b の HTTP 境界(ルーティング、認証、wire の形、Patch、DeleteOptions、Watch の射影)は `coracle-local` の `axum` の中にあり、Adapter 1 から使えなかった。TS 殻に書き直すと、K8s の振る舞いが片方のアダプタにだけ入る(ADR 0001 の禁止事項)。
+- `wasm32` のコアは I/O を持てない。一方で親 DO は、評価の結果を DO SQLite に書き、子 Facet(別の DO と別の SQLite)へ配る必要がある。親と子の書き込みは 1 つのトランザクションにならない(P3)。
+- Lease の失効、未完了の意図の再送、配送の再試行を、何かが定期的に回す必要がある。
+- Watch は DO が眠っても切れずに続く必要がある(WebSocket Hibernation)。
+
+## Decision
+
+| 決めたこと | 中身 |
+|---|---|
+| 共有の HTTP 境界 `coracle-api` | I/O の無いクレートに `dispatch` を置き、ルーティング、Bearer 認証、wire、Patch、DeleteOptions、Watch の射影、有界の Watch 履歴を持たせる。Adapter 2 の `axum` は fallback 1 つからこれを呼び、Adapter 1 は同じ物を wasm の中で呼ぶ |
+| 親ランタイムの効果ジャーナル | `coracle-wasm` に `coracle_parent_eval` を足す。ポートは書き込みを記録するだけの実装(`JournalStore`、`MirrorFacets`、`StreamWatchBus`、`HostClock`)で、1 回の評価ごとに `Effects`(RV、Cluster SQLite への書き込み、未完了の意図、Facet への操作、Watch のフレーム)を返す。import は 0 のまま |
+| 1 トランザクションで書く | TS 殻は `Effects` を `transactionSync` で Cluster SQLite と outbox に書いてから応答する。親が覚えた時点で書き込みは確定し、読みは親から返す |
+| outbox による子への配送 | Facet ごとに直列に配り、失敗は 1 秒から 60 秒までの backoff で再送する。子は配られた行を guest で検証してから、`rv` が下がらない条件付きの upsert で書く。再送しても同じ状態になる(冪等) |
+| オンデマンド alarm を 1 本 | 次の期限を `min(Lease の最短期限, 未完了の意図の次の再送, outbox の次の再送)` で求め、`setAlarm` は 1 本だけ張る。何も残っていなければ張らず、張ってあれば消す。Lease を更新するたびに期限が後ろへ動く(デッドマン・スイッチ)。期限は列のインデックス(`objects_lease_expiry`、`pending_intents (state, next_retry_at)`、`outbox (next_attempt_at)`)で引き、全表を走査しない |
+| 掃いた時刻で Lease を数える | alarm の期限には、最後に controllers が回った時刻より後に切れた Lease を数える。期限切れから alarm が鳴るまでの間に要求が来て alarm を張り直しても、まだ掃いていない Lease が期限に残るので、alarm は外れない |
+| `abort()` からの再起動 | alarm は abort 済みの Facet を `get()` で起こし、応えたら `facet_recover` を流して、その Facet 宛ての意図を再送する |
+| Watch | Chunked の Watch と、`acceptWebSocket` による Hibernation 対応の WebSocket の Watch を持つ。WebSocket は attachment に Watch の位置と仕様を持ち、DO が起き直したら復元する。位置が保持している履歴より古ければ 410 を送って閉じる |
+
+## Consequences
+
+### Positive
+
+- K8s の振る舞いは Rust の 1 か所にだけあり、TS 殻は I/O の配線だけになった。Scenario 6 で、2 つのアダプタの状態コード、本文、Watch のフレームが一字一句同じであることを CI で確かめている。
+- 親と子の非アトミックな境界は、outbox と冪等な upsert で収束する(P3)。分断と abort を workerd のテストで確かめている。
+- アイドルのクラスタは alarm を張らないので、課金と起床が起きない。
+
+### Negative / Trade-offs
+
+- 親は毎回 `Effects` を JSON で wasm の外へ出すので、書き込みの多い要求ではシリアライズの手間が増える。
+- 子 Facet の SQLite は親の書き込みを後から追う写しになる。親が正で、子は outbox が空になった時点で追いつく。
+- Pod 削除の猶予期限は core に無いので、alarm の期限にはまだ入れていない。
+
+## Alternatives Considered
+
+| 案 | 却下した理由 |
+|---|---|
+| TS 殻に HTTP のルーティングと Watch の射影を書く | K8s の振る舞いが Adapter 1 にだけ入り、ADR 0001 と P7 に反する。Scenario 6 の差の元になる |
+| wasm から DO SQLite を host import で直接触る | import が 0 でなくなり、Adapter 2 の `wasmtime` 側にも同じ import が要る。コアの決定性と検証のしやすさを失う |
+| 親と子を 1 つのトランザクションで書く | 別の DO の SQLite をまたぐトランザクションは無い。2 相コミットを自前で持つより、outbox と冪等な再送の方が単純で、TLA+ の P3 の模型にも合う |
+| Cron Worker で毎分ポーリングする | 何も無いクラスタでも毎分起き、期限の粒度も 1 分に縛られる。オーナーの規約(2026-12-14)で禁止 |
+| 期限ごとに別の alarm を張る | DO の alarm は 1 本しか持てない。最短の期限を 1 本に畳むのが唯一の形 |
