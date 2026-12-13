@@ -6,13 +6,19 @@
 //! `coracle-wasm` (`wasm32-unknown-unknown`) binary with independent per-facet
 //! SQLite files (`facets/<name>.sqlite`).
 
+pub mod auth;
+pub mod clock;
 pub mod config;
 pub mod kubeconfig;
+pub mod patch;
 pub mod server;
 pub mod sqlite_store;
 pub mod wasm_facet;
 pub mod watch_bus;
+pub mod wire;
 
+pub use auth::StaticTokenAuthenticator;
+pub use clock::{ClockMode, RuntimeClock};
 pub use config::StandaloneConfig;
 pub use kubeconfig::generate_kubeconfig;
 pub use server::{start_server, RunningServer, StandaloneRuntime};

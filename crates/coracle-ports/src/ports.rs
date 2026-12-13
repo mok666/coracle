@@ -26,6 +26,29 @@ pub trait StateStorePort {
     ) -> Result<Vec<KubeObject>, ApiError>;
     fn put(&mut self, obj: KubeObject) -> Result<(), ApiError>;
     fn delete(&mut self, key: &ResourceKey) -> Result<Option<KubeObject>, ApiError>;
+
+    /// Durably persists the Parent Supervisor's reconciliation state (pending
+    /// `FacetIntent`s and authoritative single-bind table) so that a process restart
+    /// replays it instead of silently dropping accepted deletes/binds (P3, P4).
+    ///
+    /// The default implementation keeps state volatile (in-memory test doubles).
+    fn save_supervisor_state(&mut self, _state: &SupervisorState) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    /// Loads the Parent Supervisor's previously persisted reconciliation state.
+    fn load_supervisor_state(&self) -> Result<Option<SupervisorState>, ApiError> {
+        Ok(None)
+    }
+}
+
+/// Durable Parent Supervisor reconciliation snapshot (Invariants P3 & P4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorState {
+    /// Pending idempotent Parent -> Child Facet intents, in enqueue order.
+    pub intents: Vec<FacetIntent>,
+    /// Authoritative single-bind table: `(namespace, pod name, node name)`.
+    pub bindings: Vec<(String, String, String)>,
 }
 
 /// Causal Watch event log and compaction horizon port (Invariant P2).

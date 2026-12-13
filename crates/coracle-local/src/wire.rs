@@ -1,0 +1,1052 @@
+//! Kubernetes wire-format boundary for Adapter 2.
+//!
+//! The functional core stores the typed, externally tagged `KubeObject` envelope.
+//! Kubernetes clients (`kubelet`, `kubectl`, `client-go`) speak the standard REST
+//! representation (`apiVersion`, `kind`, `metadata`, `spec`, `status`, `<Kind>List`,
+//! `{"type": "ADDED", "object": ...}` watch frames, `Status` errors). This module is
+//! the only place where the two representations meet, and it converts strictly in
+//! both directions: unknown kinds, mismatched `apiVersion`, malformed metadata or
+//! non-string `resourceVersion` values are rejected as `400 Bad Request` before any
+//! state is touched.
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use coracle_ports::{
+    ApiError, ConfigMap, Event, KubeObject, Lease, Namespace, Node, NodeCondition, ObjectMeta, Pod,
+    PodPhase, PodSpec, ResourceKind, ResourceVersion, Secret, SecretData, Service, ServiceAccount,
+    WatchEvent, WatchEventKind,
+};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+/// HTTP-level error rendered as a standard Kubernetes `Status` object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpError {
+    pub code: u16,
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl HttpError {
+    #[must_use]
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            code: 400,
+            reason: "BadRequest",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unauthorized() -> Self {
+        Self {
+            code: 401,
+            reason: "Unauthorized",
+            message: "Unauthorized".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: 404,
+            reason: "NotFound",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn method_not_allowed(message: impl Into<String>) -> Self {
+        Self {
+            code: 405,
+            reason: "MethodNotAllowed",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self {
+            code: 415,
+            reason: "UnsupportedMediaType",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: 422,
+            reason: "Invalid",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: 500,
+            reason: "InternalError",
+            message: message.into(),
+        }
+    }
+
+    /// Renders this error as a standard `meta/v1` `Status` object.
+    #[must_use]
+    pub fn to_status(&self) -> Value {
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "message": self.message,
+            "reason": self.reason,
+            "code": self.code,
+        })
+    }
+}
+
+impl From<ApiError> for HttpError {
+    fn from(err: ApiError) -> Self {
+        let reason = match &err {
+            ApiError::Conflict { .. } => "Conflict",
+            ApiError::AlreadyExists { .. } => "AlreadyExists",
+            ApiError::Gone { .. } => "Expired",
+            ApiError::Forbidden { .. } => "Forbidden",
+            ApiError::NotFound { .. } => "NotFound",
+            ApiError::Invalid { .. } => "Invalid",
+            ApiError::Overflow { .. } => "InternalError",
+            ApiError::FacetUnavailable { .. } => "ServiceUnavailable",
+        };
+        Self {
+            code: err.status_code(),
+            reason,
+            message: err.to_string(),
+        }
+    }
+}
+
+/// Static description of a served Kubernetes resource type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceDef {
+    pub kind: ResourceKind,
+    pub kind_name: &'static str,
+    pub plural: &'static str,
+    pub api_version: &'static str,
+    /// Namespaced from the Kubernetes API's point of view.
+    pub namespaced: bool,
+    pub verbs: &'static [&'static str],
+}
+
+const RW: &[&str] = &["create", "get", "list", "watch", "update", "patch"];
+const RWD: &[&str] = &[
+    "create", "delete", "get", "list", "watch", "update", "patch",
+];
+
+/// Every resource served by Adapter 2.
+pub const RESOURCES: &[ResourceDef] = &[
+    ResourceDef {
+        kind: ResourceKind::Namespace,
+        kind_name: "Namespace",
+        plural: "namespaces",
+        api_version: "v1",
+        namespaced: false,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Node,
+        kind_name: "Node",
+        plural: "nodes",
+        api_version: "v1",
+        namespaced: false,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Pod,
+        kind_name: "Pod",
+        plural: "pods",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RWD,
+    },
+    ResourceDef {
+        kind: ResourceKind::ConfigMap,
+        kind_name: "ConfigMap",
+        plural: "configmaps",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Secret,
+        kind_name: "Secret",
+        plural: "secrets",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Service,
+        kind_name: "Service",
+        plural: "services",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::ServiceAccount,
+        kind_name: "ServiceAccount",
+        plural: "serviceaccounts",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Event,
+        kind_name: "Event",
+        plural: "events",
+        api_version: "v1",
+        namespaced: true,
+        verbs: RW,
+    },
+    ResourceDef {
+        kind: ResourceKind::Lease,
+        kind_name: "Lease",
+        plural: "leases",
+        api_version: "coordination.k8s.io/v1",
+        namespaced: true,
+        verbs: RW,
+    },
+];
+
+/// Looks up the static definition of a resource kind.
+#[must_use]
+pub fn resource_def(kind: ResourceKind) -> &'static ResourceDef {
+    // RESOURCES covers every ResourceKind variant; the fallback is unreachable but panic-free.
+    RESOURCES
+        .iter()
+        .find(|d| d.kind == kind)
+        .unwrap_or(&RESOURCES[0])
+}
+
+fn kind_from_name(name: &str) -> Option<ResourceKind> {
+    RESOURCES
+        .iter()
+        .find(|d| d.kind_name == name)
+        .map(|d| d.kind)
+}
+
+const MAX_DNS_SUBDOMAIN: usize = 253;
+const MAX_DNS_LABEL: usize = 63;
+
+/// RFC 1123 DNS label (`[a-z0-9]([-a-z0-9]*[a-z0-9])?`, max 63): Namespace names.
+#[must_use]
+pub fn is_dns_label(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > MAX_DNS_LABEL {
+        return false;
+    }
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    b.first().copied().is_some_and(alnum)
+        && b.last().copied().is_some_and(alnum)
+        && b.iter().all(|&c| alnum(c) || c == b'-')
+}
+
+/// RFC 1123 DNS subdomain (dot-separated labels, max 253): object names.
+#[must_use]
+pub fn is_dns_subdomain(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_DNS_SUBDOMAIN {
+        return false;
+    }
+    s.split('.').all(|label| {
+        let b = label.as_bytes();
+        let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        !b.is_empty()
+            && b.first().copied().is_some_and(alnum)
+            && b.last().copied().is_some_and(alnum)
+            && b.iter().all(|&c| alnum(c) || c == b'-')
+    })
+}
+
+/// Validates a namespace taken from a URL path (blocks `..`, `/`, NUL, etc.).
+pub fn validate_path_namespace(ns: &str) -> Result<(), HttpError> {
+    if is_dns_label(ns) {
+        Ok(())
+    } else {
+        Err(HttpError::bad_request(
+            "invalid namespace in request path (must be an RFC 1123 DNS label)",
+        ))
+    }
+}
+
+/// Validates an object name taken from a URL path.
+pub fn validate_path_name(name: &str) -> Result<(), HttpError> {
+    if is_dns_subdomain(name) {
+        Ok(())
+    } else {
+        Err(HttpError::bad_request(
+            "invalid name in request path (must be an RFC 1123 DNS subdomain)",
+        ))
+    }
+}
+
+/// Parses a Kubernetes `resourceVersion` string (empty means "unset").
+pub fn parse_rv(raw: &str) -> Result<Option<ResourceVersion>, HttpError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u64>()
+        .map(|v| Some(ResourceVersion::new(v)))
+        .map_err(|_| HttpError::bad_request("resourceVersion must be a decimal string"))
+}
+
+// ---------------------------------------------------------------------------
+// Time formatting (RFC 3339, UTC) without OS or external date crates.
+// ---------------------------------------------------------------------------
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        y,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn split_ms(ms: u64) -> (i64, u64, u64, u64, u64) {
+    let secs = ms / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    (days, rem / 3600, (rem % 3600) / 60, rem % 60, ms % 1000)
+}
+
+/// Formats epoch milliseconds as `meta/v1.Time` (`2006-01-02T15:04:05Z`).
+#[must_use]
+pub fn format_time(ms: u64) -> String {
+    let (days, h, mi, s, _) = split_ms(ms);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// Formats epoch milliseconds as `meta/v1.MicroTime` (`2006-01-02T15:04:05.000000Z`).
+#[must_use]
+pub fn format_micro_time(ms: u64) -> String {
+    let (days, h, mi, s, frac) = split_ms(ms);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:06}Z",
+        frac.saturating_mul(1000)
+    )
+}
+
+/// Parses an RFC 3339 UTC timestamp (`...Z`, optional fraction) into epoch milliseconds.
+pub fn parse_time(raw: &str) -> Result<u64, HttpError> {
+    let err = || HttpError::bad_request("invalid RFC 3339 timestamp");
+    let b = raw.as_bytes();
+    if b.len() < 20 || b.last() != Some(&b'Z') {
+        return Err(err());
+    }
+    let num = |r: core::ops::Range<usize>| -> Result<u32, HttpError> {
+        raw.get(r)
+            .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(err)
+    };
+    let sep_ok = b.get(4) == Some(&b'-')
+        && b.get(7) == Some(&b'-')
+        && matches!(b.get(10), Some(b'T' | b't'))
+        && b.get(13) == Some(&b':')
+        && b.get(16) == Some(&b':');
+    if !sep_ok {
+        return Err(err());
+    }
+    let (y, mo, d, h, mi, s) = (
+        num(0..4)?,
+        num(5..7)?,
+        num(8..10)?,
+        num(11..13)?,
+        num(14..16)?,
+        num(17..19)?,
+    );
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return Err(err());
+    }
+    let mut millis = 0u64;
+    if b.len() > 20 {
+        if b.get(19) != Some(&b'.') {
+            return Err(err());
+        }
+        let frac = raw.get(20..b.len() - 1).ok_or_else(err)?;
+        if frac.is_empty() || !frac.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(err());
+        }
+        let padded: String = frac.chars().chain("000".chars()).take(3).collect();
+        millis = padded.parse::<u64>().map_err(|_| err())?;
+    }
+    let days = days_from_civil(i64::from(y), mo, d);
+    let secs = days
+        .checked_mul(86_400)
+        .and_then(|v| v.checked_add(i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s)))
+        .ok_or_else(err)?;
+    let secs = u64::try_from(secs).map_err(|_| err())?;
+    secs.checked_mul(1000)
+        .and_then(|v| v.checked_add(millis))
+        .ok_or_else(err)
+}
+
+// ---------------------------------------------------------------------------
+// Internal -> wire
+// ---------------------------------------------------------------------------
+
+fn encode_meta(meta: &ObjectMeta) -> Value {
+    let mut m = Map::new();
+    m.insert("name".into(), json!(meta.name));
+    if let Some(ns) = &meta.namespace {
+        m.insert("namespace".into(), json!(ns));
+    }
+    if !meta.uid.is_empty() {
+        m.insert("uid".into(), json!(meta.uid));
+    }
+    m.insert(
+        "resourceVersion".into(),
+        json!(meta.resource_version.value().to_string()),
+    );
+    if !meta.labels.is_empty() {
+        m.insert("labels".into(), json!(meta.labels));
+    }
+    if !meta.finalizers.is_empty() {
+        m.insert("finalizers".into(), json!(meta.finalizers));
+    }
+    if let Some(ts) = meta.deletion_timestamp {
+        m.insert("deletionTimestamp".into(), json!(format_time(ts)));
+    }
+    Value::Object(m)
+}
+
+fn phase_str(p: PodPhase) -> &'static str {
+    match p {
+        PodPhase::Pending => "Pending",
+        PodPhase::Running => "Running",
+        PodPhase::Succeeded => "Succeeded",
+        PodPhase::Failed => "Failed",
+    }
+}
+
+/// Converts an internal object into its standard Kubernetes JSON representation.
+#[must_use]
+pub fn encode_object(obj: &KubeObject) -> Value {
+    let def = resource_def(obj.kind());
+    let mut out = Map::new();
+    out.insert("apiVersion".into(), json!(def.api_version));
+    out.insert("kind".into(), json!(def.kind_name));
+    out.insert("metadata".into(), encode_meta(obj.meta()));
+    match obj {
+        KubeObject::Namespace(ns) => {
+            out.insert("spec".into(), json!({}));
+            out.insert("status".into(), json!({ "phase": ns.phase }));
+        }
+        KubeObject::Node(node) => {
+            let conditions: Vec<Value> = node
+                .conditions
+                .iter()
+                .map(|c| json!({ "type": c.condition_type, "status": c.status }))
+                .collect();
+            out.insert("spec".into(), json!({}));
+            out.insert("status".into(), json!({ "conditions": conditions }));
+        }
+        KubeObject::Lease(lease) => {
+            let secs = lease.lease_duration_ms / 1000;
+            out.insert(
+                "spec".into(),
+                json!({
+                    "holderIdentity": lease.holder_identity,
+                    "leaseDurationSeconds": secs,
+                    "renewTime": format_micro_time(lease.renew_time_ms),
+                }),
+            );
+        }
+        KubeObject::Pod(pod) => {
+            let mut spec = Map::new();
+            if let Some(n) = &pod.spec.node_name {
+                spec.insert("nodeName".into(), json!(n));
+            }
+            spec.insert(
+                "serviceAccountName".into(),
+                json!(pod.spec.service_account_name),
+            );
+            let containers: Vec<Value> = pod
+                .spec
+                .containers
+                .iter()
+                .map(|c| json!({ "name": c }))
+                .collect();
+            spec.insert("containers".into(), Value::Array(containers));
+            let mut volumes: Vec<Value> = pod
+                .spec
+                .referenced_secrets
+                .iter()
+                .map(|s| json!({ "name": format!("secret-{s}"), "secret": { "secretName": s } }))
+                .collect();
+            volumes.extend(
+                pod.spec.referenced_config_maps.iter().map(
+                    |c| json!({ "name": format!("configmap-{c}"), "configMap": { "name": c } }),
+                ),
+            );
+            if !volumes.is_empty() {
+                spec.insert("volumes".into(), Value::Array(volumes));
+            }
+            out.insert("spec".into(), Value::Object(spec));
+            out.insert("status".into(), json!({ "phase": phase_str(pod.phase) }));
+        }
+        KubeObject::ConfigMap(cm) => {
+            out.insert("data".into(), json!(cm.data));
+        }
+        KubeObject::Secret(sec) => {
+            let mut data = Map::new();
+            for k in sec.data.keys() {
+                if let Some(v) = sec.data.get(k) {
+                    data.insert(k.to_owned(), json!(B64.encode(v)));
+                }
+            }
+            out.insert("type".into(), json!("Opaque"));
+            out.insert("data".into(), Value::Object(data));
+        }
+        KubeObject::Service(svc) => {
+            let ports: Vec<Value> = svc.ports.iter().map(|p| json!({ "port": p })).collect();
+            out.insert(
+                "spec".into(),
+                json!({ "clusterIP": svc.cluster_ip, "ports": ports }),
+            );
+        }
+        KubeObject::ServiceAccount(_) => {}
+        KubeObject::Event(ev) => {
+            out.insert(
+                "involvedObject".into(),
+                json!({
+                    "kind": resource_def(ev.involved_kind).kind_name,
+                    "name": ev.involved_name,
+                }),
+            );
+            out.insert("reason".into(), json!(ev.reason));
+            out.insert("message".into(), json!(ev.message));
+        }
+    }
+    Value::Object(out)
+}
+
+/// Encodes a standard `<Kind>List` with `metadata.resourceVersion` as a string.
+#[must_use]
+pub fn encode_list(def: &ResourceDef, items: &[KubeObject], rv: ResourceVersion) -> Value {
+    json!({
+        "apiVersion": def.api_version,
+        "kind": format!("{}List", def.kind_name),
+        "metadata": { "resourceVersion": rv.value().to_string() },
+        "items": items.iter().map(encode_object).collect::<Vec<_>>(),
+    })
+}
+
+/// Encodes one Watch frame (`{"type": "...", "object": ...}`) as NDJSON-ready JSON.
+#[must_use]
+pub fn encode_watch_event(ev: &WatchEvent) -> Value {
+    let ty = match ev.kind {
+        WatchEventKind::Added => "ADDED",
+        WatchEventKind::Modified => "MODIFIED",
+        WatchEventKind::Deleted => "DELETED",
+        WatchEventKind::Bookmark => "BOOKMARK",
+    };
+    let object = match (&ev.kind, &ev.object) {
+        (WatchEventKind::Bookmark, _) | (_, None) => {
+            // Invariant P6: a Bookmark carries only kind + resourceVersion, never payload.
+            let def = resource_def(ev.resource_kind);
+            json!({
+                "apiVersion": def.api_version,
+                "kind": def.kind_name,
+                "metadata": { "resourceVersion": ev.resource_version.value().to_string() },
+            })
+        }
+        (_, Some(obj)) => encode_object(obj),
+    };
+    json!({ "type": ty, "object": object })
+}
+
+/// Encodes a terminal Watch `ERROR` frame carrying a `Status`.
+#[must_use]
+pub fn encode_watch_error(err: &HttpError) -> Value {
+    json!({ "type": "ERROR", "object": err.to_status() })
+}
+
+// ---------------------------------------------------------------------------
+// Wire -> internal
+// ---------------------------------------------------------------------------
+
+fn as_obj<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, HttpError> {
+    v.as_object()
+        .ok_or_else(|| HttpError::bad_request(format!("{what} must be a JSON object")))
+}
+
+fn opt_obj<'a>(
+    m: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, HttpError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => as_obj(v, key).map(Some),
+    }
+}
+
+fn opt_str<'a>(m: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, HttpError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(HttpError::bad_request(format!("{key} must be a string"))),
+    }
+}
+
+fn opt_array<'a>(m: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], HttpError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(a)) => Ok(a.as_slice()),
+        Some(_) => Err(HttpError::bad_request(format!("{key} must be an array"))),
+    }
+}
+
+fn string_map(m: &Map<String, Value>, key: &str) -> Result<BTreeMap<String, String>, HttpError> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = opt_obj(m, key)? {
+        for (k, v) in obj {
+            let s = v
+                .as_str()
+                .ok_or_else(|| HttpError::bad_request(format!("{key}.{k} must be a string")))?;
+            out.insert(k.clone(), s.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn decode_meta(m: &Map<String, Value>) -> Result<ObjectMeta, HttpError> {
+    let meta =
+        opt_obj(m, "metadata")?.ok_or_else(|| HttpError::bad_request("metadata is required"))?;
+    let name = opt_str(meta, "name")?
+        .ok_or_else(|| HttpError::bad_request("metadata.name is required"))?;
+    let mut out = ObjectMeta::new(name, opt_str(meta, "namespace")?.map(str::to_owned));
+    out.uid = opt_str(meta, "uid")?.unwrap_or_default().to_owned();
+    if let Some(rv) = opt_str(meta, "resourceVersion")? {
+        out.resource_version = parse_rv(rv)?.unwrap_or_default();
+    } else if meta.get("resourceVersion").is_some_and(|v| !v.is_null()) {
+        return Err(HttpError::bad_request(
+            "metadata.resourceVersion must be a string",
+        ));
+    }
+    out.labels = string_map(meta, "labels")?;
+    for f in opt_array(meta, "finalizers")? {
+        let s = f
+            .as_str()
+            .ok_or_else(|| HttpError::bad_request("metadata.finalizers must be strings"))?;
+        if !out.finalizers.iter().any(|x| x == s) {
+            out.finalizers.push(s.to_owned());
+        }
+    }
+    if let Some(ts) = opt_str(meta, "deletionTimestamp")? {
+        out.deletion_timestamp = Some(parse_time(ts)?);
+    }
+    Ok(out)
+}
+
+fn decode_pod_phase(raw: Option<&str>) -> Result<PodPhase, HttpError> {
+    match raw {
+        None | Some("Pending") => Ok(PodPhase::Pending),
+        Some("Running") => Ok(PodPhase::Running),
+        Some("Succeeded") => Ok(PodPhase::Succeeded),
+        Some("Failed") => Ok(PodPhase::Failed),
+        Some(_) => Err(HttpError::bad_request("unsupported status.phase")),
+    }
+}
+
+fn push_unique(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_owned());
+    }
+}
+
+fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpError> {
+    let mut out = PodSpec {
+        service_account_name: "default".to_owned(),
+        ..PodSpec::default()
+    };
+    let Some(spec) = spec else {
+        return Ok(out);
+    };
+    out.node_name = opt_str(spec, "nodeName")?
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(sa) = opt_str(spec, "serviceAccountName")?.filter(|s| !s.is_empty()) {
+        sa.clone_into(&mut out.service_account_name);
+    }
+    for c in opt_array(spec, "containers")? {
+        let c = as_obj(c, "spec.containers[]")?;
+        let name = opt_str(c, "name")?
+            .ok_or_else(|| HttpError::bad_request("spec.containers[].name is required"))?;
+        out.containers.push(name.to_owned());
+        // Secrets / ConfigMaps referenced through env and envFrom count for NodeRestriction.
+        for env in opt_array(c, "env")? {
+            let env = as_obj(env, "env[]")?;
+            if let Some(vf) = opt_obj(env, "valueFrom")? {
+                if let Some(r) = opt_obj(vf, "secretKeyRef")? {
+                    if let Some(n) = opt_str(r, "name")? {
+                        push_unique(&mut out.referenced_secrets, n);
+                    }
+                }
+                if let Some(r) = opt_obj(vf, "configMapKeyRef")? {
+                    if let Some(n) = opt_str(r, "name")? {
+                        push_unique(&mut out.referenced_config_maps, n);
+                    }
+                }
+            }
+        }
+        for ef in opt_array(c, "envFrom")? {
+            let ef = as_obj(ef, "envFrom[]")?;
+            if let Some(r) = opt_obj(ef, "secretRef")? {
+                if let Some(n) = opt_str(r, "name")? {
+                    push_unique(&mut out.referenced_secrets, n);
+                }
+            }
+            if let Some(r) = opt_obj(ef, "configMapRef")? {
+                if let Some(n) = opt_str(r, "name")? {
+                    push_unique(&mut out.referenced_config_maps, n);
+                }
+            }
+        }
+    }
+    for vol in opt_array(spec, "volumes")? {
+        let vol = as_obj(vol, "spec.volumes[]")?;
+        if let Some(s) = opt_obj(vol, "secret")? {
+            if let Some(n) = opt_str(s, "secretName")? {
+                push_unique(&mut out.referenced_secrets, n);
+            }
+        }
+        if let Some(c) = opt_obj(vol, "configMap")? {
+            if let Some(n) = opt_str(c, "name")? {
+                push_unique(&mut out.referenced_config_maps, n);
+            }
+        }
+    }
+    for ips in opt_array(spec, "imagePullSecrets")? {
+        let ips = as_obj(ips, "imagePullSecrets[]")?;
+        if let Some(n) = opt_str(ips, "name")? {
+            push_unique(&mut out.referenced_secrets, n);
+        }
+    }
+    Ok(out)
+}
+
+/// Converts a standard Kubernetes JSON object into the internal typed representation.
+///
+/// `expected` is the kind addressed by the URL; a body declaring any other `kind` or
+/// `apiVersion` is rejected with `400 Bad Request` (path/body confusion defense).
+pub fn decode_object(expected: ResourceKind, v: &Value) -> Result<KubeObject, HttpError> {
+    let def = resource_def(expected);
+    let m = as_obj(v, "request body")?;
+    if let Some(kind) = opt_str(m, "kind")? {
+        if kind != def.kind_name {
+            return Err(HttpError::bad_request(format!(
+                "body kind '{kind}' does not match request path kind '{}'",
+                def.kind_name
+            )));
+        }
+    }
+    if let Some(api) = opt_str(m, "apiVersion")? {
+        if api != def.api_version {
+            return Err(HttpError::bad_request(format!(
+                "body apiVersion '{api}' does not match '{}'",
+                def.api_version
+            )));
+        }
+    }
+    let meta = decode_meta(m)?;
+    let obj = match expected {
+        ResourceKind::Namespace => {
+            let phase = opt_obj(m, "status")?
+                .map(|s| opt_str(s, "phase"))
+                .transpose()?
+                .flatten()
+                .unwrap_or("Active")
+                .to_owned();
+            KubeObject::Namespace(Namespace { meta, phase })
+        }
+        ResourceKind::Node => {
+            let mut conditions = Vec::new();
+            if let Some(status) = opt_obj(m, "status")? {
+                for c in opt_array(status, "conditions")? {
+                    let c = as_obj(c, "status.conditions[]")?;
+                    let ty = opt_str(c, "type")?.ok_or_else(|| {
+                        HttpError::bad_request("status.conditions[].type is required")
+                    })?;
+                    let st = opt_str(c, "status")?.unwrap_or("Unknown");
+                    conditions.push(NodeCondition {
+                        condition_type: ty.to_owned(),
+                        status: st.to_owned(),
+                    });
+                }
+            }
+            let ready = conditions
+                .iter()
+                .any(|c| c.condition_type == "Ready" && c.status == "True");
+            KubeObject::Node(Node {
+                meta,
+                ready,
+                conditions,
+            })
+        }
+        ResourceKind::Lease => {
+            let spec = opt_obj(m, "spec")?;
+            let holder = spec
+                .map(|s| opt_str(s, "holderIdentity"))
+                .transpose()?
+                .flatten()
+                .unwrap_or_default()
+                .to_owned();
+            let secs = match spec.and_then(|s| s.get("leaseDurationSeconds")) {
+                None | Some(Value::Null) => 0,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    HttpError::bad_request(
+                        "spec.leaseDurationSeconds must be a non-negative integer",
+                    )
+                })?,
+            };
+            let lease_duration_ms = secs
+                .checked_mul(1000)
+                .ok_or_else(|| HttpError::bad_request("spec.leaseDurationSeconds overflows"))?;
+            let renew_time_ms = match spec.map(|s| opt_str(s, "renewTime")).transpose()?.flatten() {
+                Some(t) => parse_time(t)?,
+                None => 0,
+            };
+            KubeObject::Lease(Lease {
+                meta,
+                holder_identity: holder,
+                renew_time_ms,
+                lease_duration_ms,
+            })
+        }
+        ResourceKind::Pod => {
+            let spec = decode_pod_spec(opt_obj(m, "spec")?)?;
+            let phase = decode_pod_phase(
+                opt_obj(m, "status")?
+                    .map(|s| opt_str(s, "phase"))
+                    .transpose()?
+                    .flatten(),
+            )?;
+            KubeObject::Pod(Pod { meta, spec, phase })
+        }
+        ResourceKind::ConfigMap => KubeObject::ConfigMap(ConfigMap {
+            meta,
+            data: string_map(m, "data")?,
+        }),
+        ResourceKind::Secret => {
+            let mut data = SecretData::new();
+            if let Some(obj) = opt_obj(m, "data")? {
+                for (k, v) in obj {
+                    let s = v.as_str().ok_or_else(|| {
+                        HttpError::bad_request("Secret data values must be base64 strings")
+                    })?;
+                    let bytes = B64.decode(s).map_err(|_| {
+                        HttpError::bad_request("Secret data value is not valid base64")
+                    })?;
+                    data.insert(k.clone(), bytes);
+                }
+            }
+            for (k, v) in string_map(m, "stringData")? {
+                data.insert(k, v.into_bytes());
+            }
+            KubeObject::Secret(Secret { meta, data })
+        }
+        ResourceKind::Service => {
+            let spec = opt_obj(m, "spec")?;
+            let cluster_ip = spec
+                .map(|s| opt_str(s, "clusterIP"))
+                .transpose()?
+                .flatten()
+                .unwrap_or_default()
+                .to_owned();
+            let mut ports = Vec::new();
+            if let Some(spec) = spec {
+                for p in opt_array(spec, "ports")? {
+                    let p = as_obj(p, "spec.ports[]")?;
+                    let port = p
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .ok_or_else(|| {
+                            HttpError::bad_request("spec.ports[].port must be 0..=65535")
+                        })?;
+                    ports.push(port);
+                }
+            }
+            KubeObject::Service(Service {
+                meta,
+                cluster_ip,
+                ports,
+            })
+        }
+        ResourceKind::ServiceAccount => KubeObject::ServiceAccount(ServiceAccount { meta }),
+        ResourceKind::Event => {
+            let involved = opt_obj(m, "involvedObject")?;
+            let involved_kind = involved
+                .map(|o| opt_str(o, "kind"))
+                .transpose()?
+                .flatten()
+                .map(|k| {
+                    kind_from_name(k)
+                        .ok_or_else(|| HttpError::bad_request("unsupported involvedObject.kind"))
+                })
+                .transpose()?
+                .unwrap_or(ResourceKind::Pod);
+            let involved_name = involved
+                .map(|o| opt_str(o, "name"))
+                .transpose()?
+                .flatten()
+                .unwrap_or_default()
+                .to_owned();
+            KubeObject::Event(Event {
+                meta,
+                involved_kind,
+                involved_name,
+                reason: opt_str(m, "reason")?.unwrap_or_default().to_owned(),
+                message: opt_str(m, "message")?.unwrap_or_default().to_owned(),
+            })
+        }
+    };
+    Ok(obj)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_round_trip() {
+        for ms in [0u64, 1_000, 1_765_584_000_123, 951_782_400_000] {
+            let t = format_micro_time(ms);
+            assert_eq!(parse_time(&t).unwrap(), ms, "{t}");
+            let s = format_time(ms);
+            assert_eq!(parse_time(&s).unwrap(), ms / 1000 * 1000, "{s}");
+        }
+        assert_eq!(format_time(0), "1970-01-01T00:00:00Z");
+        assert!(parse_time("garbage").is_err());
+        assert!(parse_time("2026-13-01T00:00:00Z").is_err());
+    }
+
+    #[test]
+    fn names_reject_traversal() {
+        for bad in ["..", "../cluster", "a/b", "a\0b", "", "A", "-a", "a-"] {
+            assert!(validate_path_namespace(bad).is_err(), "{bad:?}");
+            assert!(validate_path_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_path_name("a.b-c").is_ok());
+        assert!(validate_path_namespace("a.b").is_err());
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_wire_format() {
+        let mut secret = SecretData::new();
+        secret.insert("k", vec![0, 1, 2, 255]);
+        let mut meta = ObjectMeta::new("x", Some("ns".to_owned()));
+        meta.resource_version = ResourceVersion::new(7);
+        meta.uid = "uid-7".to_owned();
+        meta.labels.insert("app".to_owned(), "web".to_owned());
+        meta.finalizers.push("f".to_owned());
+        meta.deletion_timestamp = Some(5_000);
+        let objs = vec![
+            KubeObject::Pod(Pod {
+                meta: meta.clone(),
+                spec: PodSpec {
+                    node_name: Some("n1".to_owned()),
+                    service_account_name: "sa".to_owned(),
+                    referenced_secrets: vec!["s1".to_owned()],
+                    referenced_config_maps: vec!["c1".to_owned()],
+                    containers: vec!["main".to_owned()],
+                },
+                phase: PodPhase::Running,
+            }),
+            KubeObject::Secret(Secret {
+                meta: meta.clone(),
+                data: secret,
+            }),
+            KubeObject::Lease(Lease {
+                meta: meta.clone(),
+                holder_identity: "n1".to_owned(),
+                renew_time_ms: 1_765_584_000_123,
+                lease_duration_ms: 40_000,
+            }),
+            KubeObject::Service(Service {
+                meta: meta.clone(),
+                cluster_ip: "10.0.0.1".to_owned(),
+                ports: vec![80, 443],
+            }),
+            KubeObject::Event(Event {
+                meta,
+                involved_kind: ResourceKind::Pod,
+                involved_name: "x".to_owned(),
+                reason: "r".to_owned(),
+                message: "m".to_owned(),
+            }),
+        ];
+        for obj in objs {
+            let wire = encode_object(&obj);
+            assert!(wire["metadata"]["resourceVersion"].is_string());
+            let back = decode_object(obj.kind(), &wire).unwrap();
+            assert_eq!(back, obj);
+        }
+    }
+
+    #[test]
+    fn decode_rejects_kind_and_api_version_confusion() {
+        let body = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "a"}});
+        assert_eq!(
+            decode_object(ResourceKind::ConfigMap, &body)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let body = json!({"apiVersion": "v1", "kind": "Lease", "metadata": {"name": "a"}});
+        assert_eq!(
+            decode_object(ResourceKind::Lease, &body).unwrap_err().code,
+            400
+        );
+        let body = json!({"kind": "ConfigMap", "metadata": {"name": "a", "resourceVersion": 5}});
+        assert_eq!(
+            decode_object(ResourceKind::ConfigMap, &body)
+                .unwrap_err()
+                .code,
+            400
+        );
+        let body = json!({"kind": "ConfigMap", "metadata": {"name": "a", "resourceVersion": "x"}});
+        assert_eq!(
+            decode_object(ResourceKind::ConfigMap, &body)
+                .unwrap_err()
+                .code,
+            400
+        );
+    }
+}

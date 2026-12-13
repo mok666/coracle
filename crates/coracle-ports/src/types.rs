@@ -369,6 +369,12 @@ pub struct WatchEvent {
     pub namespace: Option<String>,
     /// Always `None` for `WatchEventKind::Bookmark` (Invariant P6: zero Secret leakage).
     pub object: Option<KubeObject>,
+    /// Object state immediately before this event (`None` for `Added` / `Bookmark`).
+    ///
+    /// Selector-filtered Watch streams compare both states so that leaving the
+    /// selected set is delivered as `Deleted` and entering it as `Added` (P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_object: Option<KubeObject>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

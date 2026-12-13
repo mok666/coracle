@@ -1,5 +1,6 @@
 use coracle_ports::{
     ApiError, KubeObject, ResourceKey, ResourceKind, ResourceVersion, StateStorePort,
+    SupervisorState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -39,6 +40,10 @@ impl SqliteClusterStore {
                  name TEXT NOT NULL,
                  json TEXT NOT NULL,
                  PRIMARY KEY (kind, namespace, name)
+             );
+             CREATE TABLE IF NOT EXISTS supervisor_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 json TEXT NOT NULL
              );",
         )
         .map_err(|e| ApiError::Invalid {
@@ -194,6 +199,40 @@ impl StateStorePort for SqliteClusterStore {
                 reason: format!("sqlite put failed: {e}"),
             })?;
         Ok(())
+    }
+
+    fn save_supervisor_state(&mut self, state: &SupervisorState) -> Result<(), ApiError> {
+        let json = serde_json::to_string(state).map_err(|e| ApiError::Invalid {
+            reason: format!("failed to serialize supervisor state: {e}"),
+        })?;
+        self.conn
+            .execute(
+                "INSERT INTO supervisor_state (id, json) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                params![json],
+            )
+            .map_err(|e| ApiError::Invalid {
+                reason: format!("failed to persist supervisor state: {e}"),
+            })?;
+        Ok(())
+    }
+
+    fn load_supervisor_state(&self) -> Result<Option<SupervisorState>, ApiError> {
+        let row: Option<String> = self
+            .conn
+            .query_row("SELECT json FROM supervisor_state WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| ApiError::Invalid {
+                reason: format!("failed to read supervisor state: {e}"),
+            })?;
+        row.map(|json| {
+            serde_json::from_str(&json).map_err(|e| ApiError::Invalid {
+                reason: format!("corrupt supervisor state in cluster.sqlite: {e}"),
+            })
+        })
+        .transpose()
     }
 
     fn delete(&mut self, key: &ResourceKey) -> Result<Option<KubeObject>, ApiError> {

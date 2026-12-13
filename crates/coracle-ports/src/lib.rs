@@ -12,7 +12,8 @@ pub mod types;
 pub use auth::{AuthzRequest, CallerIdentity, RbacRule, RoleBinding, Verb};
 pub use error::ApiError;
 pub use ports::{
-    AuthnPort, ClockPort, FacetIntent, FacetSupervisorPort, StateStorePort, WatchBusPort,
+    AuthnPort, ClockPort, FacetIntent, FacetSupervisorPort, StateStorePort, SupervisorState,
+    WatchBusPort,
 };
 pub use types::{
     ConfigMap, DiscoveryDocument, Event, FacetId, KubeObject, Lease, Namespace, Node,

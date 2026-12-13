@@ -1,37 +1,61 @@
-use axum::body::Body;
-use axum::extract::{Path, Query, State};
+//! Kubernetes HTTP/Watch server for Adapter 2 (Standalone Isolated Runtime).
+//!
+//! Every request crosses three boundaries in order:
+//! 1. **Authentication** — explicit bearer tokens only (`401` for unknown/tampered).
+//! 2. **Wire format** — standard Kubernetes JSON is strictly converted to the typed core
+//!    model (`400` for kind/apiVersion/namespace/name confusion or malformed input).
+//! 3. **Functional core** — `coracle-core` performs authorization (`403`), validation,
+//!    CAS (`409`), Watch causality (`410`) and Parent <-> Child Facet reconciliation.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, put};
-use axum::{Json, Router};
-use bytes::Bytes;
-use coracle_core::{ControlPlane, FieldSelector, LabelSelector, ManualClock};
+use axum::routing::{get, MethodRouter};
+use axum::Router;
+use coracle_core::{check_cas, project_watch_event, ControlPlane, FieldSelector, LabelSelector};
 use coracle_ports::{
-    ApiError, CallerIdentity, KubeObject, PodPhase, ResourceKey, ResourceKind, ResourceVersion,
-    WatchEvent, WatchEventKind, WatchOptions,
+    ApiError, CallerIdentity, FacetId, FacetSupervisorPort, KubeObject, Pod, ResourceKey,
+    ResourceKind, ResourceVersion, StateStorePort, WatchBusPort, WatchEvent, WatchEventKind,
+    WatchOptions,
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
 
+use crate::auth::StaticTokenAuthenticator;
+use crate::clock::RuntimeClock;
 use crate::config::StandaloneConfig;
+use crate::patch::{apply_patch, PatchKind};
 use crate::sqlite_store::SqliteClusterStore;
 use crate::wasm_facet::WasmtimeFacetSupervisor;
 use crate::watch_bus::BroadcastWatchBus;
+use crate::wire::{
+    decode_object, encode_list, encode_object, encode_watch_error, encode_watch_event, parse_rv,
+    resource_def, validate_path_name, validate_path_namespace, HttpError, ResourceDef, RESOURCES,
+};
 
 /// Concrete `ControlPlane` wired to Adapter 2's SQLite Parent Supervisor + Wasmtime Child Facets.
 pub type StandaloneControlPlane =
-    ControlPlane<SqliteClusterStore, BroadcastWatchBus, ManualClock, WasmtimeFacetSupervisor>;
+    ControlPlane<SqliteClusterStore, BroadcastWatchBus, RuntimeClock, WasmtimeFacetSupervisor>;
 
-/// Shared runtime handle exposing deterministic clock and facet fault injection for E2E.
+/// Interval between Watch bookmarks when `allowWatchBookmarks=true`.
+const BOOKMARK_INTERVAL: Duration = Duration::from_secs(30);
+/// Per-stream buffered frames between the Watch pump and the HTTP body.
+const WATCH_FRAME_BUFFER: usize = 64;
+
+/// Shared runtime handle (core + authenticator + shutdown signal).
 #[derive(Debug, Clone)]
 pub struct StandaloneRuntime {
     pub cp: Arc<Mutex<StandaloneControlPlane>>,
+    auth: Arc<StaticTokenAuthenticator>,
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Handle to a running `coracle-local` TCP server instance.
@@ -39,7 +63,8 @@ pub struct StandaloneRuntime {
 pub struct RunningServer {
     local_addr: SocketAddr,
     runtime: StandaloneRuntime,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl RunningServer {
@@ -58,779 +83,1026 @@ impl RunningServer {
         &self.runtime
     }
 
-    pub fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+    /// Gracefully stops the HTTP server, every Watch stream and the background
+    /// controllers, and waits until they have released the SQLite stores.
+    pub async fn shutdown(self) {
+        let Self {
+            runtime,
+            shutdown_tx,
+            tasks,
+            ..
+        } = self;
+        let _ = shutdown_tx.send(true);
+        drop(runtime);
+        for t in tasks {
+            let _ = t.await;
         }
     }
 }
 
+fn startup_err(context: &str, e: impl core::fmt::Display) -> ApiError {
+    ApiError::Invalid {
+        reason: format!("{context}: {e}"),
+    }
+}
+
 /// Starts the Standalone Isolated Runtime (`axum` HTTP/Watch server + `cluster.sqlite` + `wasmtime` facets).
+///
+/// Startup restores durable state *before* the listener accepts requests:
+/// persisted Child Facets are re-registered, the Watch horizon is raised to the
+/// persisted RV (pre-restart cursors get `410 Gone`), and pending Parent intents
+/// (`MarkDeleting`, `FinalizeDelete`, `BindPod`) are reloaded and replayed.
 pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, ApiError> {
     let cluster_db = config.data_dir.join("cluster.sqlite");
     let facets_dir = config.data_dir.join("facets");
 
     let store = SqliteClusterStore::open(&cluster_db)?;
-    let watch_bus = BroadcastWatchBus::new();
-    let clock = ManualClock::new(config.initial_time_ms);
+    let mut watch_bus =
+        BroadcastWatchBus::with_limits(config.watch_history_limit, config.watch_broadcast_capacity);
+    watch_bus.set_floor(store.current_rv());
     let facets = WasmtimeFacetSupervisor::new(
         &facets_dir,
         &config.wasm_module_path,
         config.facet_fuel_limit,
     )?;
+    let clock = RuntimeClock::from_mode(config.clock);
 
-    let cp = ControlPlane::new(store, watch_bus, clock, facets, config.role_bindings);
+    let mut cp = ControlPlane::new(store, watch_bus, clock, facets, config.role_bindings);
+    cp.restore_supervisor_state()?;
+    let namespaces = cp.store().list(ResourceKind::Namespace, None)?;
+    for ns in namespaces {
+        cp.facets_mut()
+            .get(&FacetId::Namespace(ns.meta().name.clone()))?;
+    }
+    // Replay persisted intents; facets that are still unavailable keep them queued.
+    let _ = cp.reconcile_facets();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let runtime = StandaloneRuntime {
         cp: Arc::new(Mutex::new(cp)),
+        auth: Arc::new(config.authenticator),
+        shutdown: shutdown_rx,
     };
 
-    let router = build_router(runtime.clone());
+    let router = build_router(runtime.clone(), config.max_request_body_bytes);
     let listener = TcpListener::bind(config.bind_addr)
         .await
-        .map_err(|e| ApiError::Invalid {
-            reason: format!("failed to bind {}: {e}", config.bind_addr),
-        })?;
-    let local_addr = listener.local_addr().map_err(|e| ApiError::Invalid {
-        reason: format!("failed to read local_addr: {e}"),
-    })?;
+        .map_err(|e| startup_err(&format!("failed to bind {}", config.bind_addr), e))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| startup_err("failed to read local_addr", e))?;
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let server = axum::serve(listener, router).with_graceful_shutdown(async {
-            let _ = shutdown_rx.await;
+    let mut tasks = Vec::new();
+    let mut server_shutdown = runtime.shutdown.clone();
+    tasks.push(tokio::spawn(async move {
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            wait_shutdown(&mut server_shutdown).await;
         });
         let _ = server.await;
-    });
+    }));
+    if let Some(interval) = config.controller_interval {
+        tasks.push(tokio::spawn(controller_loop(runtime.clone(), interval)));
+    }
 
     Ok(RunningServer {
         local_addr,
         runtime,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown_tx,
+        tasks,
     })
 }
 
-fn build_router(state: StandaloneRuntime) -> Router {
-    Router::new()
-        // Health probes
+/// Resolves once the runtime's shutdown flag is raised (or its sender is dropped).
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|stop| *stop).await.map(|_| ());
+}
+
+/// Background controllers sharing the HTTP server's lifecycle: Lease expiry -> NotReady,
+/// minimal single-bind Scheduler, and durable Parent -> Child Facet intent replay.
+async fn controller_loop(rt: StandaloneRuntime, interval: Duration) {
+    let mut shutdown = rt.shutdown.clone();
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => break,
+            _ = tick.tick() => {
+                if let Ok(mut cp) = rt.cp.lock() {
+                    let _ = cp.reconcile_facets();
+                    let _ = cp.reconcile_leases();
+                    let _ = cp.schedule_pending_pods();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+
+type Rt = State<StandaloneRuntime>;
+type Q = Query<HashMap<String, String>>;
+
+fn api_prefix(def: &ResourceDef) -> String {
+    if def.api_version == "v1" {
+        "/api/v1".to_owned()
+    } else {
+        format!("/apis/{}", def.api_version)
+    }
+}
+
+fn item_routes(
+    d: &'static ResourceDef,
+    sub: Option<&'static str>,
+    namespaced: bool,
+) -> MethodRouter<StandaloneRuntime> {
+    if namespaced {
+        let mut r = get(
+            move |State(rt): Rt, h: HeaderMap, Path((ns, name)): Path<(String, String)>| async move {
+                respond(handle_get(&rt, &h, d, Some(ns), name))
+            },
+        )
+        .put(
+            move |State(rt): Rt,
+                  h: HeaderMap,
+                  Path((ns, name)): Path<(String, String)>,
+                  body: Bytes| async move {
+                respond(handle_put(&rt, &h, d, Some(ns), name, sub, &body))
+            },
+        )
+        .patch(
+            move |State(rt): Rt,
+                  h: HeaderMap,
+                  Path((ns, name)): Path<(String, String)>,
+                  body: Bytes| async move {
+                respond(handle_patch(&rt, &h, d, Some(ns), name, sub, &body))
+            },
+        );
+        if d.kind == ResourceKind::Pod && sub.is_none() {
+            r = r.delete(
+                move |State(rt): Rt, h: HeaderMap, Path((ns, name)): Path<(String, String)>| async move {
+                    handle_delete_pod(&rt, &h, ns, name)
+                },
+            );
+        }
+        r
+    } else {
+        get(
+            move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>| async move {
+                respond(handle_get(&rt, &h, d, None, name))
+            },
+        )
+        .put(
+            move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>, body: Bytes| async move {
+                respond(handle_put(&rt, &h, d, None, name, sub, &body))
+            },
+        )
+        .patch(
+            move |State(rt): Rt, h: HeaderMap, Path(name): Path<String>, body: Bytes| async move {
+                respond(handle_patch(&rt, &h, d, None, name, sub, &body))
+            },
+        )
+    }
+}
+
+fn build_router(state: StandaloneRuntime, max_body: usize) -> Router {
+    let mut router: Router<StandaloneRuntime> = Router::new()
         .route("/healthz", get(health_ok))
         .route("/livez", get(health_ok))
         .route("/readyz", get(health_ok))
-        // Kubernetes Discovery endpoints
         .route("/version", get(discovery_version))
         .route("/api", get(discovery_api))
         .route("/api/v1", get(discovery_api_v1))
         .route("/apis", get(discovery_apis))
         .route(
+            "/apis/coordination.k8s.io",
+            get(discovery_coordination_group),
+        )
+        .route(
             "/apis/coordination.k8s.io/v1",
             get(discovery_coordination_v1),
-        )
-        // Cluster-scoped resources (Parent Supervisor SQLite)
-        .route(
-            "/api/v1/namespaces",
-            get(list_namespaces).post(create_object),
-        )
-        .route("/api/v1/namespaces/{name}", get(get_namespace))
-        .route("/api/v1/nodes", get(list_nodes).post(create_object))
-        .route("/api/v1/nodes/{name}", get(get_node).put(update_object_cas))
-        .route(
-            "/api/v1/nodes/{name}/status",
-            put(update_object_cas).patch(update_object_cas),
-        )
-        .route(
-            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
-            get(list_leases),
-        )
-        .route(
-            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{name}",
-            get(get_lease)
-                .put(renew_lease_handler)
-                .patch(renew_lease_handler),
-        )
-        // Namespace-scoped resources (Isolated Wasmtime Child Facets + independent SQLite)
-        .route(
-            "/api/v1/namespaces/{ns}/pods",
-            get(list_or_watch_pods).post(create_object),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/pods/{name}",
-            get(get_pod)
-                .put(update_object_cas)
-                .delete(delete_pod_handler),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/pods/{name}/status",
-            put(patch_pod_status).patch(patch_pod_status),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/pods/{name}/finalizers",
-            patch(patch_pod_finalizers),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/configmaps",
-            get(list_configmaps).post(create_object),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/configmaps/{name}",
-            get(get_configmap).put(update_object_cas),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/secrets",
-            get(list_secrets).post(create_object),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/secrets/{name}",
-            get(get_secret).put(update_object_cas),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/services",
-            get(list_services).post(create_object),
-        )
-        .route("/api/v1/namespaces/{ns}/services/{name}", get(get_service))
-        .route(
-            "/api/v1/namespaces/{ns}/serviceaccounts",
-            get(list_serviceaccounts).post(create_object),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/serviceaccounts/{name}",
-            get(get_serviceaccount),
-        )
-        .route(
-            "/api/v1/namespaces/{ns}/events",
-            get(list_events).post(create_object),
-        )
+        );
+
+    for d in RESOURCES {
+        let prefix = api_prefix(d);
+        if d.namespaced {
+            let coll = format!("{prefix}/namespaces/{{ns}}/{}", d.plural);
+            router = router.route(
+                &coll,
+                get(
+                    move |State(rt): Rt, h: HeaderMap, Path(ns): Path<String>, Query(q): Q| async move {
+                        handle_list_or_watch(&rt, &h, d, Some(ns), &q)
+                    },
+                )
+                .post(
+                    move |State(rt): Rt, h: HeaderMap, Path(ns): Path<String>, body: Bytes| async move {
+                        respond(handle_create(&rt, &h, d, Some(ns), &body))
+                    },
+                ),
+            );
+            let item = format!("{coll}/{{name}}");
+            router = router.route(&item, item_routes(d, None, true));
+            if d.kind == ResourceKind::Pod {
+                router = router.route(
+                    &format!("{item}/status"),
+                    item_routes(d, Some("status"), true),
+                );
+            }
+            // All-namespace LIST / Watch (e.g. kubelet's `/api/v1/pods`, `/api/v1/services`).
+            router = router.route(
+                &format!("{prefix}/{}", d.plural),
+                get(move |State(rt): Rt, h: HeaderMap, Query(q): Q| async move {
+                    handle_list_or_watch(&rt, &h, d, None, &q)
+                }),
+            );
+        } else {
+            let coll = format!("{prefix}/{}", d.plural);
+            router = router.route(
+                &coll,
+                get(move |State(rt): Rt, h: HeaderMap, Query(q): Q| async move {
+                    handle_list_or_watch(&rt, &h, d, None, &q)
+                })
+                .post(
+                    move |State(rt): Rt, h: HeaderMap, body: Bytes| async move {
+                        respond(handle_create(&rt, &h, d, None, &body))
+                    },
+                ),
+            );
+            let item = format!("{coll}/{{name}}");
+            router = router.route(&item, item_routes(d, None, false));
+            if d.kind == ResourceKind::Node {
+                router = router.route(
+                    &format!("{item}/status"),
+                    item_routes(d, Some("status"), false),
+                );
+            }
+        }
+    }
+
+    router
+        .fallback(|| async {
+            error_response(&HttpError::not_found(
+                "the server could not find the requested resource",
+            ))
+        })
+        .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
-fn caller_from_headers(headers: &HeaderMap) -> CallerIdentity {
-    let Some(raw) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return CallerIdentity::Anonymous;
-    };
-    let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) else {
-        return CallerIdentity::Anonymous;
-    };
-    if token == "admin" {
-        return CallerIdentity::ClusterAdmin;
-    }
-    if let Some(node_name) = token.strip_prefix("node:") {
-        if !node_name.is_empty() {
-            return CallerIdentity::Node(node_name.to_owned());
-        }
-    }
-    if let Some(user_name) = token.strip_prefix("user:") {
-        if !user_name.is_empty() {
-            return CallerIdentity::User {
-                username: user_name.to_owned(),
-                groups: Vec::new(),
-            };
-        }
-    }
-    CallerIdentity::Anonymous
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+fn json_response(code: StatusCode, body: &Value) -> Response {
+    let bytes = serde_json::to_vec(body).unwrap_or_default();
+    Response::builder()
+        .status(code)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn api_error_response(err: ApiError) -> Response {
-    let code = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = json!({
-        "kind": "Status",
-        "apiVersion": "v1",
-        "status": "Failure",
-        "status_code": err.status_code(),
-        "message": err.to_string(),
-    });
-    (code, Json(body)).into_response()
+fn error_response(err: &HttpError) -> Response {
+    let code = StatusCode::from_u16(err.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_response(code, &err.to_status())
 }
 
-fn lock_cp(
-    state: &StandaloneRuntime,
-) -> Result<std::sync::MutexGuard<'_, StandaloneControlPlane>, ApiError> {
-    state.cp.lock().map_err(|_| ApiError::Invalid {
-        reason: "control plane mutex poisoned".to_owned(),
-    })
+fn respond(result: Result<(StatusCode, Value), HttpError>) -> Response {
+    match result {
+        Ok((code, body)) => json_response(code, &body),
+        Err(e) => error_response(&e),
+    }
 }
+
+fn lock_cp(rt: &StandaloneRuntime) -> Result<MutexGuard<'_, StandaloneControlPlane>, HttpError> {
+    rt.cp
+        .lock()
+        .map_err(|_| HttpError::internal("control plane mutex poisoned"))
+}
+
+/// Resolves the bearer token to an identity. No header -> `Anonymous` (core denies 403);
+/// a malformed, unknown, empty or tampered token -> `401 Unauthorized`.
+fn authenticate(rt: &StandaloneRuntime, headers: &HeaderMap) -> Result<CallerIdentity, HttpError> {
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return Ok(CallerIdentity::Anonymous);
+    };
+    let raw = raw.to_str().map_err(|_| HttpError::unauthorized())?;
+    let (scheme, token) = raw.split_once(' ').ok_or_else(HttpError::unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(HttpError::unauthorized());
+    }
+    rt.auth
+        .verify(token.trim())
+        .ok_or_else(HttpError::unauthorized)
+}
+
+fn parse_body(body: &[u8]) -> Result<Value, HttpError> {
+    serde_json::from_slice(body)
+        .map_err(|_| HttpError::bad_request("request body is not valid JSON"))
+}
+
+fn key_for(d: &ResourceDef, ns: Option<&str>, name: &str) -> ResourceKey {
+    match ns {
+        Some(ns) if d.namespaced => ResourceKey::namespaced(d.kind, ns, name),
+        _ => ResourceKey::cluster(d.kind, name),
+    }
+}
+
+fn validate_scope(ns: Option<&str>, name: Option<&str>) -> Result<(), HttpError> {
+    if let Some(ns) = ns {
+        validate_path_namespace(ns)?;
+    }
+    if let Some(name) = name {
+        validate_path_name(name)?;
+    }
+    Ok(())
+}
+
+/// Strictly binds the body's identity to the URL (kind is checked in `decode_object`).
+fn bind_identity(
+    d: &ResourceDef,
+    path_ns: Option<&str>,
+    path_name: Option<&str>,
+    obj: &mut KubeObject,
+) -> Result<(), HttpError> {
+    let meta = obj.meta_mut();
+    if d.namespaced {
+        match (&meta.namespace, path_ns) {
+            (None, Some(ns)) => meta.namespace = Some(ns.to_owned()),
+            (Some(body_ns), Some(ns)) if body_ns != ns => {
+                return Err(HttpError::bad_request(
+                    "metadata.namespace does not match the namespace in the request path",
+                ));
+            }
+            (_, None) => {
+                return Err(HttpError::bad_request(
+                    "namespace is required for this resource",
+                ));
+            }
+            _ => {}
+        }
+    } else if meta.namespace.is_some() {
+        return Err(HttpError::bad_request(format!(
+            "{} is cluster-scoped and must not set metadata.namespace",
+            d.kind_name
+        )));
+    }
+    if let Some(name) = path_name {
+        if meta.name != name {
+            return Err(HttpError::bad_request(
+                "metadata.name does not match the name in the request path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
 
 async fn health_ok() -> &'static str {
     "ok"
 }
 
-async fn discovery_version(State(state): State<StandaloneRuntime>, headers: HeaderMap) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.discovery(&caller) {
-        Ok(doc) => (
-            StatusCode::OK,
-            Json(json!({
-                "major": "1",
-                "minor": "31",
-                "gitVersion": doc.server_version,
-            })),
-        )
-            .into_response(),
-        Err(e) => api_error_response(e),
-    }
+fn discovery_guard(rt: &StandaloneRuntime, headers: &HeaderMap) -> Result<String, HttpError> {
+    let caller = authenticate(rt, headers)?;
+    let cp = lock_cp(rt)?;
+    Ok(cp.discovery(&caller)?.server_version)
 }
 
-async fn discovery_api(State(state): State<StandaloneRuntime>, headers: HeaderMap) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.discovery(&caller) {
-        Ok(doc) => (
+fn resource_list(group_version: &str) -> Value {
+    let mut resources = Vec::new();
+    for d in RESOURCES.iter().filter(|d| d.api_version == group_version) {
+        resources.push(json!({
+            "name": d.plural, "singularName": d.kind_name.to_ascii_lowercase(),
+            "namespaced": d.namespaced, "kind": d.kind_name, "verbs": d.verbs,
+        }));
+        if matches!(d.kind, ResourceKind::Pod | ResourceKind::Node) {
+            resources.push(json!({
+                "name": format!("{}/status", d.plural), "singularName": "",
+                "namespaced": d.namespaced, "kind": d.kind_name, "verbs": ["get", "patch", "update"],
+            }));
+        }
+    }
+    json!({
+        "kind": "APIResourceList",
+        "apiVersion": "v1",
+        "groupVersion": group_version,
+        "resources": resources,
+    })
+}
+
+fn coordination_group() -> Value {
+    let gv = json!({ "groupVersion": "coordination.k8s.io/v1", "version": "v1" });
+    json!({
+        "kind": "APIGroup",
+        "apiVersion": "v1",
+        "name": "coordination.k8s.io",
+        "versions": [gv.clone()],
+        "preferredVersion": gv,
+    })
+}
+
+async fn discovery_version(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|v| {
+        (
             StatusCode::OK,
-            Json(json!({
+            json!({ "major": "1", "minor": "31", "gitVersion": v, "platform": "coracle/standalone" }),
+        )
+    }))
+}
+
+async fn discovery_api(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| {
+        (
+            StatusCode::OK,
+            json!({
                 "kind": "APIVersions",
-                "versions": doc.api_versions,
-            })),
+                "versions": ["v1"],
+                "serverAddressByClientCIDRs": [],
+            }),
         )
-            .into_response(),
-        Err(e) => api_error_response(e),
-    }
+    }))
 }
 
-async fn discovery_api_v1(State(state): State<StandaloneRuntime>, headers: HeaderMap) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.discovery(&caller) {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({
-                "kind": "APIResourceList",
-                "groupVersion": "v1",
-                "resources": [
-                    {"name": "nodes", "namespaced": false, "kind": "Node"},
-                    {"name": "namespaces", "namespaced": false, "kind": "Namespace"},
-                    {"name": "pods", "namespaced": true, "kind": "Pod"},
-                    {"name": "configmaps", "namespaced": true, "kind": "ConfigMap"},
-                    {"name": "secrets", "namespaced": true, "kind": "Secret"},
-                    {"name": "services", "namespaced": true, "kind": "Service"},
-                    {"name": "serviceaccounts", "namespaced": true, "kind": "ServiceAccount"},
-                    {"name": "events", "namespaced": true, "kind": "Event"}
-                ]
-            })),
-        )
-            .into_response(),
-        Err(e) => api_error_response(e),
-    }
+async fn discovery_api_v1(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| (StatusCode::OK, resource_list("v1"))))
 }
 
-async fn discovery_apis(State(state): State<StandaloneRuntime>, headers: HeaderMap) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.discovery(&caller) {
-        Ok(doc) => (
+async fn discovery_apis(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| {
+        (
             StatusCode::OK,
-            Json(json!({
+            json!({
                 "kind": "APIGroupList",
                 "apiVersion": "v1",
-                "groups": doc.groups,
-            })),
+                "groups": [coordination_group()],
+            }),
         )
-            .into_response(),
-        Err(e) => api_error_response(e),
-    }
+    }))
 }
 
-async fn discovery_coordination_v1(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
+async fn discovery_coordination_group(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| (StatusCode::OK, coordination_group())))
+}
+
+async fn discovery_coordination_v1(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(
+        discovery_guard(&rt, &h).map(|_| (StatusCode::OK, resource_list("coordination.k8s.io/v1"))),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// CRUD handlers
+// ---------------------------------------------------------------------------
+
+fn handle_get(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    name: String,
+) -> Result<(StatusCode, Value), HttpError> {
+    let caller = authenticate(rt, headers)?;
+    validate_scope(ns.as_deref(), Some(&name))?;
+    let cp = lock_cp(rt)?;
+    let obj = cp.get(&caller, &key_for(d, ns.as_deref(), &name))?;
+    Ok((StatusCode::OK, encode_object(&obj)))
+}
+
+fn handle_create(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    body: &[u8],
+) -> Result<(StatusCode, Value), HttpError> {
+    let caller = authenticate(rt, headers)?;
+    validate_scope(ns.as_deref(), None)?;
+    let mut obj = decode_object(d.kind, &parse_body(body)?)?;
+    bind_identity(d, ns.as_deref(), None, &mut obj)?;
+    let mut cp = lock_cp(rt)?;
+    // Server-managed metadata is never taken from the client.
+    let now = coracle_ports::ClockPort::now_millis(cp.clock());
+    {
+        let meta = obj.meta_mut();
+        meta.resource_version = ResourceVersion::ZERO;
+        meta.uid.clear();
+        meta.deletion_timestamp = None;
+    }
+    match &mut obj {
+        // Lease freshness is stamped by the server clock (a node cannot pre-date renewals).
+        KubeObject::Lease(l) => l.renew_time_ms = now,
+        KubeObject::Pod(p) => p.phase = coracle_ports::PodPhase::Pending,
+        _ => {}
+    }
+    let created = cp.create(&caller, obj)?;
+    Ok((StatusCode::CREATED, encode_object(&created)))
+}
+
+fn handle_put(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    name: String,
+    sub: Option<&'static str>,
+    body: &[u8],
+) -> Result<(StatusCode, Value), HttpError> {
+    let caller = authenticate(rt, headers)?;
+    validate_scope(ns.as_deref(), Some(&name))?;
+    let mut obj = decode_object(d.kind, &parse_body(body)?)?;
+    bind_identity(d, ns.as_deref(), Some(&name), &mut obj)?;
+    let mut cp = lock_cp(rt)?;
+    let current = cp.get(&caller, &key_for(d, ns.as_deref(), &name))?;
+    let updated = commit_update(&mut cp, &caller, d, sub, current, obj)?;
+    Ok((StatusCode::OK, encode_object(&updated)))
+}
+
+fn handle_patch(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    name: String,
+    sub: Option<&'static str>,
+    body: &[u8],
+) -> Result<(StatusCode, Value), HttpError> {
+    let caller = authenticate(rt, headers)?;
+    validate_scope(ns.as_deref(), Some(&name))?;
+    let kind = PatchKind::from_content_type(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    )?;
+    let patch = parse_body(body)?;
+    let mut cp = lock_cp(rt)?;
+    let current = cp.get(&caller, &key_for(d, ns.as_deref(), &name))?;
+    let patched = apply_patch(kind, &encode_object(&current), &patch)?;
+    let mut obj = decode_object(d.kind, &patched)?;
+    bind_identity(d, ns.as_deref(), Some(&name), &mut obj)?;
+    let updated = commit_update(&mut cp, &caller, d, sub, current, obj)?;
+    Ok((StatusCode::OK, encode_object(&updated)))
+}
+
+/// Commits a PUT/PATCH result through the core's CAS paths.
+///
+/// `metadata.resourceVersion` in the (patched) body is the CAS precondition; when it is
+/// absent the update is unconditional against the current RV, read under the same lock.
+fn commit_update(
+    cp: &mut StandaloneControlPlane,
+    caller: &CallerIdentity,
+    d: &ResourceDef,
+    sub: Option<&str>,
+    current: KubeObject,
+    mut new: KubeObject,
+) -> Result<KubeObject, HttpError> {
+    let current_rv = current.meta().resource_version;
+    let expected = match new.meta().resource_version {
+        ResourceVersion::ZERO => current_rv,
+        rv => rv,
     };
-    match cp.discovery(&caller) {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({
-                "kind": "APIResourceList",
-                "groupVersion": "coordination.k8s.io/v1",
-                "resources": [
-                    {"name": "leases", "namespaced": true, "kind": "Lease"}
-                ]
-            })),
-        )
-            .into_response(),
-        Err(e) => api_error_response(e),
+    {
+        let meta = new.meta_mut();
+        current.meta().uid.clone_into(&mut meta.uid);
+        meta.deletion_timestamp = current.meta().deletion_timestamp;
+    }
+    let ns = current.meta().namespace.clone().unwrap_or_default();
+    let name = current.meta().name.clone();
+
+    match (current, new, sub) {
+        (KubeObject::Pod(_), KubeObject::Pod(p), Some("status")) => Ok(KubeObject::Pod(
+            cp.update_pod_status(caller, &ns, &name, p.phase, expected)?,
+        )),
+        (KubeObject::Pod(cur), KubeObject::Pod(p), None) => {
+            update_pod(cp, caller, &ns, &name, cur, p, expected)
+        }
+        (KubeObject::Node(cur), KubeObject::Node(n), Some("status")) => {
+            let mut merged = cur;
+            merged.ready = n.ready;
+            merged.conditions = n.conditions;
+            merged.meta.resource_version = expected;
+            Ok(cp.update_cas(caller, KubeObject::Node(merged), expected)?)
+        }
+        (KubeObject::Node(cur), KubeObject::Node(mut n), None) => {
+            // The main resource never mutates status (Kubernetes subresource semantics).
+            n.ready = cur.ready;
+            n.conditions = cur.conditions;
+            Ok(cp.update_cas(caller, KubeObject::Node(n), expected)?)
+        }
+        (KubeObject::Lease(cur), KubeObject::Lease(mut l), None) => {
+            if ns == "kube-node-lease" {
+                check_cas(expected, current_rv)?;
+                let duration = if l.lease_duration_ms == 0 {
+                    cur.lease_duration_ms
+                } else {
+                    l.lease_duration_ms
+                };
+                Ok(KubeObject::Lease(cp.renew_lease(caller, &name, duration)?))
+            } else {
+                l.renew_time_ms = coracle_ports::ClockPort::now_millis(cp.clock());
+                Ok(cp.update_cas(caller, KubeObject::Lease(l), expected)?)
+            }
+        }
+        (_, other, None) => Ok(cp.update_cas(caller, other, expected)?),
+        (_, _, Some(_)) => Err(HttpError::not_found(format!(
+            "subresource is not supported for {}",
+            d.plural
+        ))),
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct ListQuery {
-    #[serde(default)]
-    watch: Option<bool>,
-    #[serde(rename = "resourceVersion")]
-    resource_version: Option<u64>,
-    #[serde(rename = "fieldSelector")]
+fn update_pod(
+    cp: &mut StandaloneControlPlane,
+    caller: &CallerIdentity,
+    ns: &str,
+    name: &str,
+    cur: Pod,
+    mut new: Pod,
+    expected: ResourceVersion,
+) -> Result<KubeObject, HttpError> {
+    // The resourceVersion precondition is evaluated first, as in kube-apiserver.
+    check_cas(expected, cur.meta.resource_version)?;
+    if new.spec.node_name != cur.spec.node_name {
+        return Err(HttpError::invalid(
+            "spec.nodeName is immutable (Pods are bound by the scheduler)",
+        ));
+    }
+    let removed: Vec<String> = cur
+        .meta
+        .finalizers
+        .iter()
+        .filter(|f| !new.meta.finalizers.contains(f))
+        .cloned()
+        .collect();
+    let added = new
+        .meta
+        .finalizers
+        .iter()
+        .any(|f| !cur.meta.finalizers.contains(f));
+    let mut normalized = new.clone();
+    normalized.meta.finalizers.clone_from(&cur.meta.finalizers);
+    normalized.meta.resource_version = cur.meta.resource_version;
+    normalized.phase = cur.phase;
+    let other_changes = normalized != cur;
+
+    if !removed.is_empty() && !added && !other_changes {
+        // Finalizer removal: CAS chain through the core so the last removal enqueues
+        // the durable FinalizeDelete intent (P3).
+        let mut rv = expected;
+        let mut last = cur;
+        for f in &removed {
+            last = cp.remove_pod_finalizer(caller, ns, name, f, rv)?;
+            rv = last.meta.resource_version;
+        }
+        return Ok(KubeObject::Pod(last));
+    }
+    if !other_changes && !added {
+        // No-op update still honours the CAS precondition.
+        check_cas(expected, cur.meta.resource_version)?;
+        return Ok(KubeObject::Pod(cur));
+    }
+    if matches!(caller, CallerIdentity::Node(_)) {
+        // NodeRestriction: a kubelet may update Pod status or drop finalizers, never
+        // the Pod spec/metadata (that would let it reference foreign Secrets).
+        return Err(ApiError::Forbidden {
+            reason: "NodeRestriction: nodes may only update pod status or remove finalizers"
+                .to_owned(),
+        }
+        .into());
+    }
+    if cur.meta.deletion_timestamp.is_some() {
+        return Err(HttpError::invalid(
+            "pod is terminating: only finalizer removal is permitted",
+        ));
+    }
+    new.phase = cur.phase;
+    Ok(cp.update_cas(caller, KubeObject::Pod(new), expected)?)
+}
+
+fn handle_delete_pod(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    ns: String,
+    name: String,
+) -> Response {
+    let result = (|| -> Result<Response, HttpError> {
+        let caller = authenticate(rt, headers)?;
+        validate_scope(Some(&ns), Some(&name))?;
+        let mut cp = lock_cp(rt)?;
+        let rv = cp.delete_pod(&caller, &ns, &name)?;
+        let key = ResourceKey::namespaced(ResourceKind::Pod, &ns, &name);
+        // Internal read after the delete was authorized above.
+        Ok(match cp.get(&CallerIdentity::ClusterAdmin, &key) {
+            Ok(obj) => json_response(StatusCode::OK, &encode_object(&obj)),
+            Err(ApiError::FacetUnavailable { .. }) => json_response(
+                StatusCode::ACCEPTED,
+                &json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": "Success", "code": 202,
+                    "message": "deletion intent persisted; the Child Facet is restarting",
+                    "details": { "name": name, "kind": "pods", "resourceVersion": rv.value().to_string() },
+                }),
+            ),
+            Err(_) => json_response(
+                StatusCode::OK,
+                &json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": "Success", "code": 200,
+                    "details": { "name": name, "kind": "pods" },
+                }),
+            ),
+        })
+    })();
+    result.unwrap_or_else(|e| error_response(&e))
+}
+
+// ---------------------------------------------------------------------------
+// LIST and Watch
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct WatchParams {
+    rv: Option<ResourceVersion>,
     field_selector: Option<String>,
-    #[serde(rename = "labelSelector")]
     label_selector: Option<String>,
-    #[serde(rename = "allowWatchBookmarks")]
-    allow_bookmarks: Option<bool>,
+    allow_bookmarks: bool,
+    timeout: Option<Duration>,
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateCasBody {
-    object: KubeObject,
-    expected_rv: u64,
+fn flag(q: &HashMap<String, String>, k: &str) -> bool {
+    q.get(k).is_some_and(|v| v == "true" || v == "1")
 }
 
-#[derive(Debug, Deserialize)]
-struct LeaseRenewBody {
-    lease_duration_ms: u64,
+fn non_empty(q: &HashMap<String, String>, k: &str) -> Option<String> {
+    q.get(k).filter(|v| !v.is_empty()).cloned()
 }
 
-#[derive(Debug, Deserialize)]
-struct PodStatusPatchBody {
-    phase: PodPhase,
-    expected_rv: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct PodFinalizerPatchBody {
-    remove: String,
-    expected_rv: u64,
-}
-
-async fn create_object(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Json(obj): Json<KubeObject>,
+fn handle_list_or_watch(
+    rt: &StandaloneRuntime,
+    headers: &HeaderMap,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    q: &HashMap<String, String>,
 ) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.create(&caller, obj) {
-        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
-
-async fn update_object_cas(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Json(body): Json<UpdateCasBody>,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.update_cas(&caller, body.object, ResourceVersion::new(body.expected_rv)) {
-        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
-
-async fn list_namespaces(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::Namespace, None, q)
-}
-
-async fn get_namespace(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::cluster(ResourceKind::Namespace, name),
-    )
-}
-
-async fn list_nodes(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::Node, None, q)
-}
-
-async fn get_node(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::cluster(ResourceKind::Node, name),
-    )
-}
-
-async fn list_leases(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(
-        state,
-        headers,
-        ResourceKind::Lease,
-        Some("kube-node-lease"),
-        q,
-    )
-}
-
-async fn get_lease(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::Lease, "kube-node-lease", name),
-    )
-}
-
-async fn renew_lease_handler(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-    Json(body): Json<LeaseRenewBody>,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.renew_lease(&caller, &name, body.lease_duration_ms) {
-        Ok(lease) => (StatusCode::OK, Json(lease)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
-
-async fn list_or_watch_pods(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    if q.watch == Some(true) {
-        return watch_stream_helper(state, headers, ResourceKind::Pod, Some(ns), q);
-    }
-    list_helper(state, headers, ResourceKind::Pod, Some(&ns), q)
-}
-
-async fn get_pod(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::Pod, ns, name),
-    )
-}
-
-async fn delete_pod_handler(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.delete_pod(&caller, &ns, &name) {
-        Ok(rv) => (
+    let result = (|| -> Result<Response, HttpError> {
+        let caller = authenticate(rt, headers)?;
+        validate_scope(ns.as_deref(), None)?;
+        let params = WatchParams {
+            rv: parse_rv(q.get("resourceVersion").map_or("", String::as_str))?,
+            field_selector: non_empty(q, "fieldSelector"),
+            label_selector: non_empty(q, "labelSelector"),
+            allow_bookmarks: flag(q, "allowWatchBookmarks"),
+            timeout: match q.get("timeoutSeconds") {
+                None => None,
+                Some(s) => Some(Duration::from_secs(s.parse::<u64>().map_err(|_| {
+                    HttpError::bad_request("timeoutSeconds must be a non-negative integer")
+                })?)),
+            },
+        };
+        if flag(q, "watch") {
+            return start_watch(rt, caller, d, ns, params);
+        }
+        let cp = lock_cp(rt)?;
+        let list = cp.list(
+            &caller,
+            d.kind,
+            ns.as_deref(),
+            params.field_selector.as_deref(),
+            params.label_selector.as_deref(),
+        )?;
+        Ok(json_response(
             StatusCode::OK,
-            Json(json!({ "status": "Deleting", "resourceVersion": rv.value() })),
-        )
-            .into_response(),
-        Err(e) => api_error_response(e),
-    }
+            &encode_list(d, &list.items, list.resource_version),
+        ))
+    })();
+    result.unwrap_or_else(|e| error_response(&e))
 }
 
-async fn patch_pod_status(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-    Json(body): Json<PodStatusPatchBody>,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.update_pod_status(
-        &caller,
-        &ns,
-        &name,
-        body.phase,
-        ResourceVersion::new(body.expected_rv),
-    ) {
-        Ok(pod) => (StatusCode::OK, Json(pod)).into_response(),
-        Err(e) => api_error_response(e),
-    }
+fn frame(v: &Value) -> Bytes {
+    let mut line = serde_json::to_vec(v).unwrap_or_default();
+    line.push(b'\n');
+    Bytes::from(line)
 }
 
-async fn patch_pod_finalizers(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-    Json(body): Json<PodFinalizerPatchBody>,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let mut cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.remove_pod_finalizer(
-        &caller,
-        &ns,
-        &name,
-        &body.remove,
-        ResourceVersion::new(body.expected_rv),
-    ) {
-        Ok(pod) => (StatusCode::OK, Json(pod)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
+fn start_watch(
+    rt: &StandaloneRuntime,
+    caller: CallerIdentity,
+    d: &'static ResourceDef,
+    ns: Option<String>,
+    params: WatchParams,
+) -> Result<Response, HttpError> {
+    let field_sel = params
+        .field_selector
+        .as_deref()
+        .map(FieldSelector::parse)
+        .transpose()?;
+    let label_sel = params
+        .label_selector
+        .as_deref()
+        .map(LabelSelector::parse)
+        .transpose()?;
 
-async fn list_configmaps(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::ConfigMap, Some(&ns), q)
-}
-
-async fn get_configmap(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::ConfigMap, ns, name),
-    )
-}
-
-async fn list_secrets(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::Secret, Some(&ns), q)
-}
-
-async fn get_secret(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::Secret, ns, name),
-    )
-}
-
-async fn list_services(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::Service, Some(&ns), q)
-}
-
-async fn get_service(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::Service, ns, name),
-    )
-}
-
-async fn list_serviceaccounts(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::ServiceAccount, Some(&ns), q)
-}
-
-async fn get_serviceaccount(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path((ns, name)): Path<(String, String)>,
-) -> Response {
-    get_helper(
-        state,
-        headers,
-        ResourceKey::namespaced(ResourceKind::ServiceAccount, ns, name),
-    )
-}
-
-async fn list_events(
-    State(state): State<StandaloneRuntime>,
-    headers: HeaderMap,
-    Path(ns): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    list_helper(state, headers, ResourceKind::Event, Some(&ns), q)
-}
-
-fn get_helper(state: StandaloneRuntime, headers: HeaderMap, key: ResourceKey) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.get(&caller, &key) {
-        Ok(obj) => (StatusCode::OK, Json(obj)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
-
-fn list_helper(
-    state: StandaloneRuntime,
-    headers: HeaderMap,
-    kind: ResourceKind,
-    namespace: Option<&str>,
-    q: ListQuery,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let cp = match lock_cp(&state) {
-        Ok(g) => g,
-        Err(e) => return api_error_response(e),
-    };
-    match cp.list(
-        &caller,
-        kind,
-        namespace,
-        q.field_selector.as_deref(),
-        q.label_selector.as_deref(),
-    ) {
-        Ok(list) => (StatusCode::OK, Json(list)).into_response(),
-        Err(e) => api_error_response(e),
-    }
-}
-
-fn watch_stream_helper(
-    state: StandaloneRuntime,
-    headers: HeaderMap,
-    kind: ResourceKind,
-    namespace: Option<String>,
-    q: ListQuery,
-) -> Response {
-    let caller = caller_from_headers(&headers);
-    let from_rv = ResourceVersion::new(q.resource_version.unwrap_or(0));
-
-    let (initial_events, rx, latest_rv) = {
-        let cp = match lock_cp(&state) {
-            Ok(g) => g,
-            Err(e) => return api_error_response(e),
+    let (initial, rx, cursor) = {
+        let cp = lock_cp(rt)?;
+        let current = cp.store().current_rv();
+        let from_rv = match params.rv {
+            Some(rv) if rv != ResourceVersion::ZERO => rv,
+            _ => current.max(cp.watch_bus().compacted_rv()),
         };
         let opts = WatchOptions {
-            kind,
-            namespace: namespace.clone(),
+            kind: d.kind,
+            namespace: ns.clone(),
             from_rv,
-            field_selector: q.field_selector.clone(),
-            label_selector: q.label_selector.clone(),
-            allow_bookmarks: q.allow_bookmarks.unwrap_or(false),
+            field_selector: params.field_selector.clone(),
+            label_selector: params.label_selector.clone(),
+            allow_bookmarks: params.allow_bookmarks,
         };
-        let batch = match cp.watch(&caller, &opts) {
-            Ok(b) => b,
-            Err(e) => return api_error_response(e),
-        };
+        // Authorizes Watch, validates selectors and enforces the 410 horizon.
+        let batch = cp.watch(&caller, &opts)?;
+        let mut initial = batch.events;
+        if matches!(params.rv, None | Some(ResourceVersion::ZERO)) {
+            // "Start at most recent": synthesize ADDED for the current state.
+            let list = cp.list(
+                &caller,
+                d.kind,
+                ns.as_deref(),
+                params.field_selector.as_deref(),
+                params.label_selector.as_deref(),
+            )?;
+            initial = list
+                .items
+                .into_iter()
+                .map(|obj| WatchEvent {
+                    kind: WatchEventKind::Added,
+                    resource_version: obj.meta().resource_version,
+                    resource_kind: d.kind,
+                    namespace: obj.meta().namespace.clone(),
+                    object: Some(obj),
+                    prev_object: None,
+                })
+                .collect();
+        }
         let rx = cp.watch_bus().subscribe();
-        (batch.events, rx, batch.latest_rv)
+        (initial, rx, batch.latest_rv.max(from_rv))
     };
 
-    let field_sel = match q.field_selector.as_deref() {
-        Some(raw) => match FieldSelector::parse(raw) {
-            Ok(fs) => Some(fs),
-            Err(e) => return api_error_response(e),
-        },
-        None => None,
+    let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(WATCH_FRAME_BUFFER);
+    let pump = WatchPump {
+        rt: rt.clone(),
+        caller,
+        def: d,
+        namespace: ns,
+        params,
+        field_sel,
+        label_sel,
+        cursor,
+        tx,
     };
-    let label_sel = match q.label_selector.as_deref() {
-        Some(raw) => match LabelSelector::parse(raw) {
-            Ok(ls) => Some(ls),
-            Err(e) => return api_error_response(e),
-        },
-        None => None,
-    };
-
-    let mut last_sent_rv = initial_events
-        .iter()
-        .filter(|e| e.kind != WatchEventKind::Bookmark)
-        .map(|e| e.resource_version)
-        .max()
-        .unwrap_or(latest_rv.max(from_rv));
-
-    let initial_chunks: Vec<Result<Bytes, std::io::Error>> = initial_events
-        .into_iter()
-        .filter_map(|ev| encode_watch_line(&ev).map(Ok))
-        .collect();
-
-    let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let ev = msg.ok()?;
-        if ev.resource_version <= last_sent_rv {
-            return None;
-        }
-        if ev.resource_kind != kind {
-            return None;
-        }
-        if namespace.is_some() && ev.namespace != namespace {
-            return None;
-        }
-        if let Some(obj) = &ev.object {
-            if field_sel.as_ref().is_some_and(|fs| !fs.matches(obj)) {
-                return None;
-            }
-            if label_sel.as_ref().is_some_and(|ls| !ls.matches(obj)) {
-                return None;
-            }
-        }
-        last_sent_rv = ev.resource_version;
-        encode_watch_line(&ev).map(Ok)
-    });
-
-    let combined = tokio_stream::iter(initial_chunks).chain(live_stream);
-    let body = Body::from_stream(combined);
+    tokio::spawn(pump.run(initial, rx));
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(ReceiverStream::new(body_rx)))
+        .map_err(|_| HttpError::internal("failed to build watch response"))
 }
 
-fn encode_watch_line(ev: &WatchEvent) -> Option<Bytes> {
-    let mut line = serde_json::to_string(ev).ok()?;
-    line.push('\n');
-    Some(Bytes::from(line))
+/// Per-stream Watch pump: forwards live events, recovers from broadcast `Lagged` by
+/// replaying the durable history from the last delivered RV (or terminates with an
+/// `ERROR 410` frame if that RV was compacted), and never skips an event silently (P2).
+struct WatchPump {
+    rt: StandaloneRuntime,
+    caller: CallerIdentity,
+    def: &'static ResourceDef,
+    namespace: Option<String>,
+    params: WatchParams,
+    field_sel: Option<FieldSelector>,
+    label_sel: Option<LabelSelector>,
+    /// Highest RV this stream has fully processed.
+    cursor: ResourceVersion,
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+}
+
+impl WatchPump {
+    async fn send(&self, v: &Value) -> bool {
+        self.tx.send(Ok(frame(v))).await.is_ok()
+    }
+
+    fn matches(&self, obj: &KubeObject) -> bool {
+        self.field_sel.as_ref().is_none_or(|fs| fs.matches(obj))
+            && self.label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
+    }
+
+    /// Projects and forwards one raw bus event. Returns `false` once the client is gone.
+    async fn forward_raw(&mut self, ev: &WatchEvent) -> bool {
+        if ev.resource_version <= self.cursor {
+            return true;
+        }
+        self.cursor = ev.resource_version;
+        if ev.resource_kind != self.def.kind
+            || (self.namespace.is_some() && ev.namespace != self.namespace)
+        {
+            return true;
+        }
+        match project_watch_event(ev, |o| self.matches(o)) {
+            Some(out) => self.send(&encode_watch_event(&out)).await,
+            None => true,
+        }
+    }
+
+    async fn fail(&self, err: &HttpError) {
+        let _ = self.send(&encode_watch_error(err)).await;
+    }
+
+    async fn replay_after_lag(&mut self) -> bool {
+        let opts = WatchOptions {
+            kind: self.def.kind,
+            namespace: self.namespace.clone(),
+            from_rv: self.cursor,
+            field_selector: self.params.field_selector.clone(),
+            label_selector: self.params.label_selector.clone(),
+            allow_bookmarks: false,
+        };
+        let replay = match self.rt.cp.lock() {
+            Ok(cp) => cp.watch(&self.caller, &opts).map_err(HttpError::from),
+            Err(_) => Err(HttpError::internal("control plane mutex poisoned")),
+        };
+        match replay {
+            Ok(batch) => {
+                for ev in batch.events {
+                    if ev.resource_version <= self.cursor {
+                        continue;
+                    }
+                    self.cursor = ev.resource_version;
+                    if !self.send(&encode_watch_event(&ev)).await {
+                        return false;
+                    }
+                }
+                // Everything up to the snapshot's RV has now been delivered.
+                if batch.latest_rv > self.cursor {
+                    self.cursor = batch.latest_rv;
+                }
+                true
+            }
+            Err(e) => {
+                self.fail(&e).await;
+                false
+            }
+        }
+    }
+
+    async fn run(mut self, initial: Vec<WatchEvent>, mut rx: broadcast::Receiver<WatchEvent>) {
+        for ev in &initial {
+            if !self.send(&encode_watch_event(ev)).await {
+                return;
+            }
+        }
+        let mut shutdown = self.rt.shutdown.clone();
+        let deadline = self.params.timeout.map(|t| tokio::time::Instant::now() + t);
+        let mut bookmarks = tokio::time::interval(BOOKMARK_INTERVAL);
+        bookmarks.tick().await;
+        loop {
+            let recv = tokio::select! {
+                () = wait_shutdown(&mut shutdown) => return,
+                () = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => core::future::pending::<()>().await,
+                    }
+                } => return,
+                _ = bookmarks.tick(), if self.params.allow_bookmarks => {
+                    let bm = WatchEvent {
+                        kind: WatchEventKind::Bookmark,
+                        resource_version: self.cursor,
+                        resource_kind: self.def.kind,
+                        namespace: self.namespace.clone(),
+                        object: None,
+                        prev_object: None,
+                    };
+                    if !self.send(&encode_watch_event(&bm)).await {
+                        return;
+                    }
+                    continue;
+                }
+                r = rx.recv() => r,
+            };
+            let keep_going = match recv {
+                Ok(ev) => self.forward_raw(&ev).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => self.replay_after_lag().await,
+                Err(broadcast::error::RecvError::Closed) => false,
+            };
+            if !keep_going {
+                return;
+            }
+        }
+    }
+}
+
+/// Re-exported for tests: resolves the static definition of a kind.
+#[must_use]
+pub fn wire_def(kind: ResourceKind) -> &'static ResourceDef {
+    resource_def(kind)
 }

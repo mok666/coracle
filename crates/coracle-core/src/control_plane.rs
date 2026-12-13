@@ -1,8 +1,8 @@
 use coracle_ports::{
     ApiError, AuthzRequest, CallerIdentity, ClockPort, DiscoveryDocument, FacetId, FacetIntent,
     FacetSupervisorPort, KubeObject, Lease, NodeCondition, ObjectList, ObjectMeta, Pod, PodPhase,
-    ResourceKey, ResourceKind, ResourceVersion, RoleBinding, StateStorePort, Verb, WatchBatch,
-    WatchBusPort, WatchEvent, WatchEventKind, WatchOptions,
+    ResourceKey, ResourceKind, ResourceVersion, RoleBinding, StateStorePort, SupervisorState, Verb,
+    WatchBatch, WatchBusPort, WatchEvent, WatchEventKind, WatchOptions,
 };
 use std::collections::BTreeMap;
 
@@ -10,6 +10,18 @@ use crate::authz::Authorizer;
 use crate::lease::{compute_lease_expiry, is_lease_valid};
 use crate::meta::{check_cas, validate_meta};
 use crate::selector::{FieldSelector, LabelSelector};
+use crate::watch::project_watch_event;
+
+/// Result of applying one durable Parent -> Child Facet intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentOutcome {
+    /// Converged; remove from the queue.
+    Applied,
+    /// No longer applicable (target gone or superseded); remove from the queue.
+    Dropped,
+    /// Not yet applicable (facet unavailable / finalizers remain); keep queued.
+    Retain,
+}
 
 /// Hexagonal Kubernetes Control Plane core operating strictly through zero-I/O port traits.
 ///
@@ -166,6 +178,7 @@ where
             resource_kind: kind,
             namespace: obj.meta().namespace.clone(),
             object: Some(obj.clone()),
+            prev_object: None,
         })?;
 
         Ok(obj)
@@ -283,6 +296,7 @@ where
             resource_kind: kind,
             namespace: obj.meta().namespace.clone(),
             object: Some(obj.clone()),
+            prev_object: Some(current),
         })?;
 
         Ok(obj)
@@ -323,6 +337,7 @@ where
         };
 
         check_cas(expected_rv, pod.meta.resource_version)?;
+        let prev = KubeObject::Pod(pod.clone());
         let next_rv = self.store.allocate_rv()?;
         pod.phase = phase;
         pod.meta.resource_version = next_rv;
@@ -335,6 +350,7 @@ where
             resource_kind: ResourceKind::Pod,
             namespace: Some(namespace.to_owned()),
             object: Some(wrapped),
+            prev_object: Some(prev),
         })?;
 
         Ok(pod)
@@ -376,6 +392,7 @@ where
         };
 
         check_cas(expected_rv, pod.meta.resource_version)?;
+        let prev = KubeObject::Pod(pod.clone());
         let next_rv = self.store.allocate_rv()?;
         pod.meta.finalizers.retain(|f| f != finalizer);
         pod.meta.resource_version = next_rv;
@@ -388,6 +405,7 @@ where
             resource_kind: ResourceKind::Pod,
             namespace: Some(namespace.to_owned()),
             object: Some(wrapped),
+            prev_object: Some(prev),
         })?;
 
         if pod.meta.deletion_timestamp.is_some() && pod.meta.finalizers.is_empty() {
@@ -396,7 +414,7 @@ where
                 name: name.to_owned(),
                 uid: pod.meta.uid.clone(),
                 target_rv: next_rv,
-            });
+            })?;
         }
 
         Ok(pod)
@@ -453,7 +471,7 @@ where
             uid,
             target_rv,
             deletion_timestamp: now,
-        });
+        })?;
 
         let _ = self.reconcile_facets();
         Ok(target_rv)
@@ -486,10 +504,15 @@ where
 
         let rv = self.store.allocate_rv()?;
         let lease_key = ResourceKey::namespaced(ResourceKind::Lease, "kube-node-lease", node_name);
-        let uid = self
-            .store
-            .get(&lease_key)?
+        let prev_lease = self.store.get(&lease_key)?;
+        let uid = prev_lease
+            .as_ref()
             .map_or_else(|| format!("uid-{}", rv.value()), |o| o.meta().uid.clone());
+        let lease_event_kind = if prev_lease.is_some() {
+            WatchEventKind::Modified
+        } else {
+            WatchEventKind::Added
+        };
 
         let mut meta = ObjectMeta::new(node_name, Some("kube-node-lease".to_owned()));
         meta.uid = uid;
@@ -503,17 +526,19 @@ where
         };
         self.store.put(KubeObject::Lease(lease.clone()))?;
         self.watch_bus.publish(WatchEvent {
-            kind: WatchEventKind::Modified,
+            kind: lease_event_kind,
             resource_version: rv,
             resource_kind: ResourceKind::Lease,
             namespace: Some("kube-node-lease".to_owned()),
             object: Some(KubeObject::Lease(lease.clone())),
+            prev_object: prev_lease,
         })?;
 
         // Mark Node Ready if registered
         let node_key = ResourceKey::cluster(ResourceKind::Node, node_name);
         if let Some(KubeObject::Node(mut node)) = self.store.get(&node_key)? {
             if !node.ready {
+                let prev_node = KubeObject::Node(node.clone());
                 let node_rv = self.store.allocate_rv()?;
                 node.ready = true;
                 node.meta.resource_version = node_rv;
@@ -528,6 +553,7 @@ where
                     resource_kind: ResourceKind::Node,
                     namespace: None,
                     object: Some(KubeObject::Node(node)),
+                    prev_object: Some(prev_node),
                 })?;
             }
         }
@@ -555,6 +581,7 @@ where
                 _ => false,
             };
             if !valid {
+                let prev_node = KubeObject::Node(node.clone());
                 let rv = self.store.allocate_rv()?;
                 node.ready = false;
                 node.meta.resource_version = rv;
@@ -570,6 +597,7 @@ where
                     resource_kind: ResourceKind::Node,
                     namespace: None,
                     object: Some(KubeObject::Node(node)),
+                    prev_object: Some(prev_node),
                 })?;
             }
         }
@@ -655,7 +683,7 @@ where
                     uid: pod.meta.uid.clone(),
                     target_rv,
                     node_name: chosen_node.clone(),
-                });
+                })?;
                 scheduled.push((ns.clone(), pod.meta.name, chosen_node));
             }
         }
@@ -667,168 +695,25 @@ where
     /// Idempotently reconciles queued Parent Supervisor -> Child Facet intents (Invariant P3).
     ///
     /// Intents targeting currently aborted (`FacetUnavailable`) Child Facets remain durably
-    /// queued and converge cleanly once the facet recovers.
+    /// queued and converge cleanly once the facet recovers. An intent whose application fails
+    /// with any other error is also retained (never silently dropped) and the first error is
+    /// returned after every other intent has been attempted.
     pub fn reconcile_facets(&mut self) -> Result<usize, ApiError> {
+        let before = self.supervisor_state();
         let pending = core::mem::take(&mut self.intent_queue);
         let mut remaining = Vec::new();
         let mut applied = 0usize;
+        let mut first_error: Option<ApiError> = None;
 
         for intent in pending {
-            match intent {
-                FacetIntent::BindPod {
-                    namespace,
-                    name,
-                    uid,
-                    target_rv,
-                    node_name,
-                } => {
-                    let facet = FacetId::Namespace(namespace.clone());
-                    let key = ResourceKey::namespaced(ResourceKind::Pod, &namespace, &name);
-                    match self.facets.facet_get(&facet, &key) {
-                        Err(ApiError::FacetUnavailable { .. }) => {
-                            remaining.push(FacetIntent::BindPod {
-                                namespace,
-                                name,
-                                uid,
-                                target_rv,
-                                node_name,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                        Ok(None) => {
-                            self.authoritative_bindings.remove(&(namespace, name));
-                        }
-                        Ok(Some(KubeObject::Pod(mut pod))) => {
-                            if pod.spec.node_name.as_deref() == Some(node_name.as_str()) {
-                                // Already reconciled (idempotent)
-                                applied = applied.saturating_add(1);
-                                continue;
-                            }
-                            if pod.meta.deletion_timestamp.is_some() {
-                                continue;
-                            }
-                            let rv = self.store.allocate_rv()?;
-                            pod.spec.node_name = Some(node_name);
-                            pod.meta.resource_version = rv;
-                            let wrapped = KubeObject::Pod(pod);
-                            self.facets.facet_put(&facet, wrapped.clone())?;
-                            self.watch_bus.publish(WatchEvent {
-                                kind: WatchEventKind::Modified,
-                                resource_version: rv,
-                                resource_kind: ResourceKind::Pod,
-                                namespace: Some(namespace),
-                                object: Some(wrapped),
-                            })?;
-                            applied = applied.saturating_add(1);
-                        }
-                        Ok(Some(_)) => {}
-                    }
-                }
-                FacetIntent::MarkDeleting {
-                    namespace,
-                    name,
-                    uid,
-                    target_rv,
-                    deletion_timestamp,
-                } => {
-                    let facet = FacetId::Namespace(namespace.clone());
-                    let key = ResourceKey::namespaced(ResourceKind::Pod, &namespace, &name);
-                    match self.facets.facet_get(&facet, &key) {
-                        Err(ApiError::FacetUnavailable { .. }) => {
-                            remaining.push(FacetIntent::MarkDeleting {
-                                namespace,
-                                name,
-                                uid,
-                                target_rv,
-                                deletion_timestamp,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                        Ok(None) => {
-                            self.authoritative_bindings.remove(&(namespace, name));
-                            applied = applied.saturating_add(1);
-                        }
-                        Ok(Some(KubeObject::Pod(mut pod))) => {
-                            if pod.meta.deletion_timestamp.is_none() {
-                                let rv = self.store.allocate_rv()?;
-                                pod.meta.deletion_timestamp = Some(deletion_timestamp);
-                                pod.meta.resource_version = rv;
-                                let wrapped = KubeObject::Pod(pod.clone());
-                                self.facets.facet_put(&facet, wrapped.clone())?;
-                                self.watch_bus.publish(WatchEvent {
-                                    kind: WatchEventKind::Modified,
-                                    resource_version: rv,
-                                    resource_kind: ResourceKind::Pod,
-                                    namespace: Some(namespace.clone()),
-                                    object: Some(wrapped),
-                                })?;
-                            }
-                            applied = applied.saturating_add(1);
-                            if pod.meta.finalizers.is_empty() {
-                                // No finalizers left -> physically garbage collect now
-                                let del_rv = self.store.allocate_rv()?;
-                                let _ = self.facets.facet_delete(&facet, &key)?;
-                                self.authoritative_bindings
-                                    .remove(&(namespace.clone(), name.clone()));
-                                self.watch_bus.publish(WatchEvent {
-                                    kind: WatchEventKind::Deleted,
-                                    resource_version: del_rv,
-                                    resource_kind: ResourceKind::Pod,
-                                    namespace: Some(namespace),
-                                    object: Some(KubeObject::Pod(pod)),
-                                })?;
-                            }
-                        }
-                        Ok(Some(_)) => {}
-                    }
-                }
-                FacetIntent::FinalizeDelete {
-                    namespace,
-                    name,
-                    uid,
-                    target_rv,
-                } => {
-                    let facet = FacetId::Namespace(namespace.clone());
-                    let key = ResourceKey::namespaced(ResourceKind::Pod, &namespace, &name);
-                    match self.facets.facet_get(&facet, &key) {
-                        Err(ApiError::FacetUnavailable { .. }) => {
-                            remaining.push(FacetIntent::FinalizeDelete {
-                                namespace,
-                                name,
-                                uid,
-                                target_rv,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                        Ok(None) => {
-                            self.authoritative_bindings.remove(&(namespace, name));
-                            applied = applied.saturating_add(1);
-                        }
-                        Ok(Some(KubeObject::Pod(pod))) => {
-                            if !pod.meta.finalizers.is_empty() {
-                                // P3 Finalizer Safety: never delete while Finalizers remain
-                                remaining.push(FacetIntent::FinalizeDelete {
-                                    namespace,
-                                    name,
-                                    uid,
-                                    target_rv,
-                                });
-                                continue;
-                            }
-                            let del_rv = self.store.allocate_rv()?;
-                            let _ = self.facets.facet_delete(&facet, &key)?;
-                            self.authoritative_bindings
-                                .remove(&(namespace.clone(), name.clone()));
-                            self.watch_bus.publish(WatchEvent {
-                                kind: WatchEventKind::Deleted,
-                                resource_version: del_rv,
-                                resource_kind: ResourceKind::Pod,
-                                namespace: Some(namespace),
-                                object: Some(KubeObject::Pod(pod)),
-                            })?;
-                            applied = applied.saturating_add(1);
-                        }
-                        Ok(Some(_)) => {}
+            match self.apply_intent(&intent) {
+                Ok(IntentOutcome::Applied) => applied = applied.saturating_add(1),
+                Ok(IntentOutcome::Dropped) => {}
+                Ok(IntentOutcome::Retain) => remaining.push(intent),
+                Err(e) => {
+                    remaining.push(intent);
+                    if first_error.is_none() {
+                        first_error = Some(e);
                     }
                 }
             }
@@ -837,7 +722,185 @@ where
         // Preserve any intents appended during reconciliation
         remaining.append(&mut self.intent_queue);
         self.intent_queue = remaining;
-        Ok(applied)
+        if self.supervisor_state() != before {
+            self.persist_supervisor_state()?;
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(applied),
+        }
+    }
+
+    fn apply_intent(&mut self, intent: &FacetIntent) -> Result<IntentOutcome, ApiError> {
+        match intent {
+            FacetIntent::BindPod {
+                namespace,
+                name,
+                node_name,
+                ..
+            } => {
+                let facet = FacetId::Namespace(namespace.clone());
+                let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
+                match self.facets.facet_get(&facet, &key) {
+                    Err(ApiError::FacetUnavailable { .. }) => Ok(IntentOutcome::Retain),
+                    Err(e) => Err(e),
+                    Ok(None) => {
+                        self.authoritative_bindings
+                            .remove(&(namespace.clone(), name.clone()));
+                        Ok(IntentOutcome::Dropped)
+                    }
+                    Ok(Some(KubeObject::Pod(mut pod))) => {
+                        if pod.spec.node_name.as_deref() == Some(node_name.as_str()) {
+                            // Already reconciled (idempotent)
+                            return Ok(IntentOutcome::Applied);
+                        }
+                        if pod.meta.deletion_timestamp.is_some() {
+                            return Ok(IntentOutcome::Dropped);
+                        }
+                        let prev = KubeObject::Pod(pod.clone());
+                        let rv = self.store.allocate_rv()?;
+                        pod.spec.node_name = Some(node_name.clone());
+                        pod.meta.resource_version = rv;
+                        let wrapped = KubeObject::Pod(pod);
+                        self.facets.facet_put(&facet, wrapped.clone())?;
+                        self.watch_bus.publish(WatchEvent {
+                            kind: WatchEventKind::Modified,
+                            resource_version: rv,
+                            resource_kind: ResourceKind::Pod,
+                            namespace: Some(namespace.clone()),
+                            object: Some(wrapped),
+                            prev_object: Some(prev),
+                        })?;
+                        Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(_)) => Ok(IntentOutcome::Dropped),
+                }
+            }
+            FacetIntent::MarkDeleting {
+                namespace,
+                name,
+                deletion_timestamp,
+                ..
+            } => {
+                let facet = FacetId::Namespace(namespace.clone());
+                let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
+                match self.facets.facet_get(&facet, &key) {
+                    Err(ApiError::FacetUnavailable { .. }) => Ok(IntentOutcome::Retain),
+                    Err(e) => Err(e),
+                    Ok(None) => {
+                        self.authoritative_bindings
+                            .remove(&(namespace.clone(), name.clone()));
+                        Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(KubeObject::Pod(mut pod))) => {
+                        if pod.meta.deletion_timestamp.is_none() {
+                            let prev = KubeObject::Pod(pod.clone());
+                            let rv = self.store.allocate_rv()?;
+                            pod.meta.deletion_timestamp = Some(*deletion_timestamp);
+                            pod.meta.resource_version = rv;
+                            let wrapped = KubeObject::Pod(pod.clone());
+                            self.facets.facet_put(&facet, wrapped.clone())?;
+                            self.watch_bus.publish(WatchEvent {
+                                kind: WatchEventKind::Modified,
+                                resource_version: rv,
+                                resource_kind: ResourceKind::Pod,
+                                namespace: Some(namespace.clone()),
+                                object: Some(wrapped),
+                                prev_object: Some(prev),
+                            })?;
+                        }
+                        if pod.meta.finalizers.is_empty() {
+                            // No finalizers left -> physically garbage collect now
+                            self.physically_delete_pod(&facet, &key, pod)?;
+                        }
+                        Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(_)) => Ok(IntentOutcome::Dropped),
+                }
+            }
+            FacetIntent::FinalizeDelete {
+                namespace, name, ..
+            } => {
+                let facet = FacetId::Namespace(namespace.clone());
+                let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
+                match self.facets.facet_get(&facet, &key) {
+                    Err(ApiError::FacetUnavailable { .. }) => Ok(IntentOutcome::Retain),
+                    Err(e) => Err(e),
+                    Ok(None) => {
+                        self.authoritative_bindings
+                            .remove(&(namespace.clone(), name.clone()));
+                        Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(KubeObject::Pod(pod))) => {
+                        if !pod.meta.finalizers.is_empty() {
+                            // P3 Finalizer Safety: never delete while Finalizers remain
+                            return Ok(IntentOutcome::Retain);
+                        }
+                        self.physically_delete_pod(&facet, &key, pod)?;
+                        Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(_)) => Ok(IntentOutcome::Dropped),
+                }
+            }
+        }
+    }
+
+    fn physically_delete_pod(
+        &mut self,
+        facet: &FacetId,
+        key: &ResourceKey,
+        pod: Pod,
+    ) -> Result<(), ApiError> {
+        let del_rv = self.store.allocate_rv()?;
+        let _ = self.facets.facet_delete(facet, key)?;
+        let namespace = key.namespace.clone().unwrap_or_default();
+        self.authoritative_bindings
+            .remove(&(namespace.clone(), key.name.clone()));
+        let mut last = pod;
+        let prev = KubeObject::Pod(last.clone());
+        last.meta.resource_version = del_rv;
+        self.watch_bus.publish(WatchEvent {
+            kind: WatchEventKind::Deleted,
+            resource_version: del_rv,
+            resource_kind: ResourceKind::Pod,
+            namespace: Some(namespace),
+            object: Some(KubeObject::Pod(last)),
+            prev_object: Some(prev),
+        })
+    }
+
+    /// Returns a snapshot of the Parent Supervisor's durable reconciliation state.
+    #[must_use]
+    pub fn supervisor_state(&self) -> SupervisorState {
+        SupervisorState {
+            intents: self.intent_queue.clone(),
+            bindings: self
+                .authoritative_bindings
+                .iter()
+                .map(|((ns, name), node)| (ns.clone(), name.clone(), node.clone()))
+                .collect(),
+        }
+    }
+
+    /// Restores pending intents and the single-bind table persisted by a previous
+    /// Parent Supervisor process (restart replay, Invariants P3 & P4).
+    pub fn restore_supervisor_state(&mut self) -> Result<(), ApiError> {
+        if let Some(state) = self.store.load_supervisor_state()? {
+            for intent in state.intents {
+                if !self.intent_queue.contains(&intent) {
+                    self.intent_queue.push(intent);
+                }
+            }
+            for (ns, name, node) in state.bindings {
+                self.authoritative_bindings.insert((ns, name), node);
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_supervisor_state(&mut self) -> Result<(), ApiError> {
+        let state = self.supervisor_state();
+        self.store.save_supervisor_state(&state)
     }
 
     /// Streams causal Watch events from `opts.from_rv` with optional selectors and Bookmarks (P2).
@@ -872,23 +935,17 @@ where
         };
 
         let raw_events = self.watch_bus.events_since(opts.from_rv)?;
+        let matcher = |obj: &KubeObject| {
+            field_sel.as_ref().is_none_or(|fs| fs.matches(obj))
+                && label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
+        };
         let mut events: Vec<WatchEvent> = raw_events
-            .into_iter()
+            .iter()
             .filter(|ev| {
-                if ev.resource_kind != opts.kind {
-                    return false;
-                }
-                if opts.namespace.is_some() && ev.namespace != opts.namespace {
-                    return false;
-                }
-                match &ev.object {
-                    Some(obj) => {
-                        field_sel.as_ref().is_none_or(|fs| fs.matches(obj))
-                            && label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
-                    }
-                    None => true,
-                }
+                ev.resource_kind == opts.kind
+                    && (opts.namespace.is_none() || ev.namespace == opts.namespace)
             })
+            .filter_map(|ev| project_watch_event(ev, matcher))
             .collect();
 
         let latest_rv = self.store.current_rv();
@@ -900,6 +957,7 @@ where
                 resource_kind: opts.kind,
                 namespace: opts.namespace.clone(),
                 object: None,
+                prev_object: None,
             });
         }
 
@@ -973,10 +1031,12 @@ where
         Ok(all)
     }
 
-    fn enqueue_intent(&mut self, intent: FacetIntent) {
+    /// Enqueues an intent and durably persists it before the caller acknowledges (P3).
+    fn enqueue_intent(&mut self, intent: FacetIntent) -> Result<(), ApiError> {
         if !self.intent_queue.contains(&intent) {
             self.intent_queue.push(intent);
         }
+        self.persist_supervisor_state()
     }
 
     fn has_delete_intent(&self, namespace: &str, name: &str) -> bool {

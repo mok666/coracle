@@ -1,6 +1,14 @@
 use coracle_ports::RoleBinding;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::auth::StaticTokenAuthenticator;
+use crate::clock::ClockMode;
+use crate::watch_bus::{DEFAULT_WATCH_BROADCAST_CAPACITY, DEFAULT_WATCH_HISTORY_LIMIT};
+
+/// Default maximum request body (Kubernetes API server uses 3 MiB).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
 
 /// Runtime configuration for Adapter 2 (Standalone Isolated Runtime).
 #[derive(Debug, Clone)]
@@ -15,11 +23,40 @@ pub struct StandaloneConfig {
     pub bind_addr: SocketAddr,
     /// Optional RBAC RoleBindings enforced alongside `NodeRestriction`.
     pub role_bindings: Vec<RoleBinding>,
-    /// Initial deterministic clock timestamp in epoch milliseconds.
-    pub initial_time_ms: u64,
+    /// Bearer-token authenticator (no built-in credentials; empty denies everyone).
+    pub authenticator: StaticTokenAuthenticator,
+    /// Wall clock in production; deterministic manual clock only for tests.
+    pub clock: ClockMode,
+    /// Period of the background controllers (scheduler, lease and facet reconcilers).
+    /// `None` disables them (deterministic tests drive the core directly).
+    pub controller_interval: Option<Duration>,
+    /// Number of Watch events retained for resume before compaction (`410 Gone`).
+    pub watch_history_limit: usize,
+    /// Live Watch fan-out buffer per subscriber before `Lagged` recovery kicks in.
+    pub watch_broadcast_capacity: usize,
+    /// Maximum accepted request body size; larger bodies receive `413`.
+    pub max_request_body_bytes: usize,
 }
 
 impl StandaloneConfig {
+    /// Production defaults: wall clock, background controllers every second.
+    #[must_use]
+    pub fn new(data_dir: PathBuf, authenticator: StaticTokenAuthenticator) -> Self {
+        Self {
+            data_dir,
+            wasm_module_path: Self::default_wasm_path(),
+            facet_fuel_limit: 50_000_000,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6443),
+            role_bindings: Vec::new(),
+            authenticator,
+            clock: ClockMode::System,
+            controller_interval: Some(Duration::from_secs(1)),
+            watch_history_limit: DEFAULT_WATCH_HISTORY_LIMIT,
+            watch_broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+        }
+    }
+
     /// Locates the workspace's release `coracle_wasm.wasm` binary by default.
     #[must_use]
     pub fn default_wasm_path() -> PathBuf {

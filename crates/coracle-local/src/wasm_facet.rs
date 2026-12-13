@@ -201,23 +201,74 @@ impl WasmtimeFacetSupervisor {
             });
         }
 
-        Ok(Self {
+        let mut sup = Self {
             facets_dir: facets_dir.to_path_buf(),
             engine,
             module,
             module_import_count,
             fuel_limit,
             slots: BTreeMap::new(),
-        })
+        };
+        sup.restore_persisted_facets()?;
+        Ok(sup)
+    }
+
+    /// Scans `facets_dir` and re-registers every persisted `ns-<name>.sqlite` Child Facet
+    /// so that a restarted Parent Supervisor serves existing objects (GET/LIST) and
+    /// detects duplicate creates before accepting any request.
+    fn restore_persisted_facets(&mut self) -> Result<(), ApiError> {
+        let entries = std::fs::read_dir(&self.facets_dir).map_err(|e| ApiError::Invalid {
+            reason: format!("failed to scan facets dir: {e}"),
+        })?;
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::Invalid {
+                reason: format!("failed to read facets dir entry: {e}"),
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(ns) = name
+                .strip_prefix("ns-")
+                .and_then(|rest| rest.strip_suffix(".sqlite"))
+            else {
+                continue;
+            };
+            if is_valid_namespace(ns) {
+                found.push(FacetId::Namespace(ns.to_owned()));
+            }
+        }
+        found.sort();
+        for facet in found {
+            self.ensure_slot(&facet)?;
+        }
+        Ok(())
     }
 
     /// Returns the independent SQLite file path for a Child Facet (`facets/ns-<name>.sqlite`).
-    #[must_use]
-    pub fn facet_sqlite_path(&self, facet: &FacetId) -> PathBuf {
+    ///
+    /// Fails closed for anything other than an RFC 1123 DNS-label namespace, so that a
+    /// crafted namespace (`../cluster`, `a/b`, NUL, ...) can never escape `facets_dir`.
+    pub fn facet_sqlite_path(&self, facet: &FacetId) -> Result<PathBuf, ApiError> {
         match facet {
-            FacetId::Cluster => self.facets_dir.join("cluster.sqlite"),
-            FacetId::Namespace(ns) => self.facets_dir.join(format!("ns-{ns}.sqlite")),
+            FacetId::Cluster => Err(ApiError::Invalid {
+                reason: "the cluster store is not a Child Facet".to_owned(),
+            }),
+            FacetId::Namespace(ns) if is_valid_namespace(ns) => {
+                Ok(self.facets_dir.join(format!("ns-{ns}.sqlite")))
+            }
+            FacetId::Namespace(_) => Err(ApiError::Invalid {
+                reason: "invalid namespace for Child Facet (must be an RFC 1123 DNS label)"
+                    .to_owned(),
+            }),
         }
+    }
+
+    /// Returns whether a Child Facet slot is currently loaded in this process.
+    #[must_use]
+    pub fn is_loaded(&self, facet: &FacetId) -> bool {
+        self.slots.contains_key(facet)
     }
 
     /// Returns the number of host/WASI imports declared by the loaded `coracle_wasm.wasm` (must be 0).
@@ -260,7 +311,7 @@ impl WasmtimeFacetSupervisor {
         if self.slots.contains_key(facet) {
             return Ok(());
         }
-        let sqlite_path = self.facet_sqlite_path(facet);
+        let sqlite_path = self.facet_sqlite_path(facet)?;
         let conn = open_facet_sqlite(&sqlite_path)?;
         let wasm = WasmFacetInstance::instantiate(&self.engine, &self.module, self.fuel_limit)?;
         self.slots.insert(
@@ -274,6 +325,27 @@ impl WasmtimeFacetSupervisor {
             },
         );
         Ok(())
+    }
+}
+
+/// RFC 1123 DNS label check used for facet file names (path-traversal guard).
+fn is_valid_namespace(ns: &str) -> bool {
+    let b = ns.as_bytes();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty()
+        && b.len() <= 63
+        && b.first().copied().is_some_and(alnum)
+        && b.last().copied().is_some_and(alnum)
+        && b.iter().all(|&c| alnum(c) || c == b'-')
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), ApiError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ApiError::Invalid {
+            reason: format!("failed to delete facet sqlite '{}': {e}", path.display()),
+        }),
     }
 }
 
@@ -351,13 +423,24 @@ impl FacetSupervisorPort for WasmtimeFacetSupervisor {
     }
 
     fn delete(&mut self, facet: &FacetId) -> Result<(), ApiError> {
-        if let Some(slot) = self.slots.remove(facet) {
-            let sqlite_path = slot.sqlite_path.clone();
-            drop(slot);
-            let _ = std::fs::remove_file(&sqlite_path);
-            let _ = std::fs::remove_file(format!("{}-wal", sqlite_path.display()));
-            let _ = std::fs::remove_file(format!("{}-shm", sqlite_path.display()));
-        }
+        // Resolve (and validate) the durable path regardless of whether a slot is loaded:
+        // an unloaded facet's SQLite must be removed too, or its data would resurrect.
+        let sqlite_path = match self.slots.remove(facet) {
+            Some(slot) => {
+                let path = slot.sqlite_path.clone();
+                // Close the connection before unlinking (required on Windows).
+                drop(slot);
+                path
+            }
+            None => self.facet_sqlite_path(facet)?,
+        };
+        let mut wal = sqlite_path.clone().into_os_string();
+        wal.push("-wal");
+        let mut shm = sqlite_path.clone().into_os_string();
+        shm.push("-shm");
+        remove_file_if_exists(&sqlite_path)?;
+        remove_file_if_exists(Path::new(&wal))?;
+        remove_file_if_exists(Path::new(&shm))?;
         Ok(())
     }
 

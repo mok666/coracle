@@ -7,6 +7,7 @@ pub mod lease;
 pub mod memory;
 pub mod meta;
 pub mod selector;
+pub mod watch;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -19,6 +20,7 @@ pub use memory::{
 };
 pub use meta::{check_cas, validate_meta};
 pub use selector::{FieldRequirement, FieldSelector, LabelRequirement, LabelSelector};
+pub use watch::project_watch_event;
 
 #[cfg(test)]
 mod tests {

@@ -20,10 +20,12 @@ wasmtime.workspace = true
 tokio-stream.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true
+serde_yaml = "0.9"
 
 [lints]
 workspace = true
