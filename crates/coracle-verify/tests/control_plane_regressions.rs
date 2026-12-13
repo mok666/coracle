@@ -14,8 +14,9 @@ use coracle_core::{
 };
 use coracle_ports::{
     ApiError, CallerIdentity, ClockPort, ConfigMap, FacetId, FacetIntent, FacetSupervisorPort,
-    KubeObject, Lease, Namespace, Node, ObjectMeta, Pod, PodPhase, PodSpec, ResourceKey,
-    ResourceKind, ResourceVersion, StateStorePort, SupervisorState, WatchEventKind, WatchOptions,
+    KubeObject, Lease, Namespace, Node, ObjectMeta, Pod, PodPhase, PodSpec, RbacRule, ResourceKey,
+    ResourceKind, ResourceVersion, RoleBinding, StateStorePort, SupervisorState, Verb,
+    WatchEventKind, WatchOptions,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -564,6 +565,133 @@ fn heartbeat_lease_creation_marks_the_node_ready() {
         let scheduled = cp.schedule_pending_pods().unwrap();
         assert_eq!(scheduled.len(), usize::from(fresh), "fresh={fresh}");
     }
+}
+
+/// A Lease whose `renewTime + duration` overflows is refused (422) before it is stored,
+/// on create and on update; and a stored one (written by an older version) is treated as
+/// expired instead of aborting the Lease scan for every other Node.
+#[test]
+fn overflowing_lease_expiry_is_rejected_and_never_stalls_the_scan() {
+    let (mut cp, _) = make_cp();
+    let node_caller = CallerIdentity::Node("n1".to_owned());
+    cp.create(&ADMIN, ns("kube-node-lease", &[])).unwrap();
+    cp.create(&node_caller, node("n1")).unwrap();
+    let KubeObject::Lease(mut l) = lease("kube-node-lease", "n1", &[]) else {
+        unreachable!()
+    };
+    l.renew_time_ms = 1_000;
+    l.lease_duration_ms = u64::MAX;
+    let err = cp
+        .create(&node_caller, KubeObject::Lease(l.clone()))
+        .unwrap_err();
+    assert_eq!(err.status_code(), 422, "{err:?}");
+    l.lease_duration_ms = 40_000;
+    let created = cp
+        .create(&node_caller, KubeObject::Lease(l.clone()))
+        .unwrap();
+    let mut evil = l.clone();
+    evil.lease_duration_ms = u64::MAX;
+    let err = cp
+        .update_cas(
+            &ADMIN,
+            KubeObject::Lease(evil),
+            created.meta().resource_version,
+        )
+        .unwrap_err();
+    assert_eq!(err.status_code(), 422, "{err:?}");
+
+    // Pre-existing poisoned data: two Ready Nodes, one with an overflowing Lease.
+    let mut store = FlakyStore::default();
+    for name in ["bad", "good"] {
+        store.inner.put(node(name)).unwrap();
+    }
+    let KubeObject::Lease(mut poisoned) = lease("kube-node-lease", "bad", &[]) else {
+        unreachable!()
+    };
+    poisoned.renew_time_ms = u64::MAX;
+    poisoned.lease_duration_ms = 1;
+    store.inner.put(KubeObject::Lease(poisoned)).unwrap();
+    let mut cp: Cp = ControlPlane::new(
+        store,
+        InMemoryWatchBus::new(),
+        ManualClock::new(1_000),
+        SimulatedFacetSupervisor::new(AdapterProfile::StandaloneWasmtime),
+        Vec::new(),
+    );
+    let mut not_ready = cp.reconcile_leases().unwrap();
+    not_ready.sort();
+    assert_eq!(not_ready, vec!["bad".to_owned(), "good".to_owned()]);
+    assert!(cp.schedule_pending_pods().unwrap().is_empty());
+}
+
+/// A principal that was only delegated Lease update/patch rights cannot make a Node
+/// Ready through its `kube-node-lease` Lease; the Node's own heartbeat still can.
+#[test]
+fn delegated_lease_writer_cannot_mark_a_node_ready() {
+    let operator = CallerIdentity::User {
+        username: "lease-operator".to_owned(),
+        groups: Vec::new(),
+    };
+    let store = FlakyStore::default();
+    let mut cp: Cp = ControlPlane::new(
+        store,
+        InMemoryWatchBus::new(),
+        ManualClock::new(1_000),
+        SimulatedFacetSupervisor::new(AdapterProfile::StandaloneWasmtime),
+        vec![RoleBinding {
+            subject: operator.clone(),
+            rules: vec![RbacRule {
+                verbs: vec![Verb::Get, Verb::Create, Verb::Update, Verb::Patch],
+                resources: vec![ResourceKind::Lease],
+                namespaces: Some(vec!["kube-node-lease".to_owned()]),
+            }],
+        }],
+    );
+    let node_caller = CallerIdentity::Node("n1".to_owned());
+    cp.create(&ADMIN, ns("kube-node-lease", &[])).unwrap();
+    cp.create(&node_caller, node("n1")).unwrap();
+    assert_eq!(cp.reconcile_leases().unwrap(), vec!["n1".to_owned()]);
+    let is_ready = |cp: &Cp| {
+        let KubeObject::Node(n) = cp
+            .get(&ADMIN, &ResourceKey::cluster(ResourceKind::Node, "n1"))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        n.ready
+    };
+    let KubeObject::Lease(mut l) = lease("kube-node-lease", "n1", &[]) else {
+        unreachable!()
+    };
+    l.renew_time_ms = 1_000;
+    let created = cp.create(&operator, KubeObject::Lease(l.clone())).unwrap();
+    assert!(
+        !is_ready(&cp),
+        "a delegated Lease create must not mark the Node Ready"
+    );
+    let KubeObject::Lease(cur) = created else {
+        unreachable!()
+    };
+    let updated = cp
+        .update_node_lease(
+            &operator,
+            Verb::Patch,
+            cur.clone(),
+            cur.meta.resource_version,
+        )
+        .unwrap();
+    assert!(
+        !is_ready(&cp),
+        "a delegated Lease patch must not mark the Node Ready"
+    );
+    cp.update_node_lease(
+        &node_caller,
+        Verb::Update,
+        updated.clone(),
+        updated.meta.resource_version,
+    )
+    .unwrap();
+    assert!(is_ready(&cp), "the Node's own heartbeat marks it Ready");
 }
 
 /// Removing the last Finalizer while changing labels projects the DELETED event from the
