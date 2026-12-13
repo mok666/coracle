@@ -4,6 +4,9 @@ use coracle_ports::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::data_dir_lock::DataDirLock;
 
 /// Parent Supervisor cluster-scoped SQLite store (`cluster.sqlite` in WAL mode).
 ///
@@ -13,6 +16,8 @@ use std::path::Path;
 pub struct SqliteClusterStore {
     conn: Connection,
     cached_rv: ResourceVersion,
+    /// Declared after `conn`, so the directory is unlocked only after SQLite is closed.
+    data_dir_lock: Option<Arc<DataDirLock>>,
 }
 
 impl SqliteClusterStore {
@@ -64,7 +69,14 @@ impl SqliteClusterStore {
         Ok(Self {
             conn,
             cached_rv: ResourceVersion::new(rv_u64),
+            data_dir_lock: None,
         })
+    }
+
+    /// Makes this store co-own the data directory lock: the directory stays locked for
+    /// as long as this SQLite handle is alive, however many control-plane clones exist.
+    pub fn hold_data_dir_lock(&mut self, lock: Arc<DataDirLock>) {
+        self.data_dir_lock = Some(lock);
     }
 }
 

@@ -45,6 +45,11 @@ pub struct StandaloneConfig {
     /// TLS endpoint material. `None` serves plain HTTP, which is accepted **only on a
     /// loopback bind address** (bearer tokens never cross a network in cleartext).
     pub tls: Option<TlsMaterial>,
+    /// When `tls` is `None`, `Some(extra_sans)` makes `start_server` mint (or reuse) a
+    /// private CA and server certificate under `<data-dir>/tls/` — *after* it has taken
+    /// the data-directory lock. The certificate covers `localhost`, the loopback
+    /// addresses, the bind IP and every extra SAN.
+    pub self_signed_tls: Option<Vec<String>>,
 }
 
 impl StandaloneConfig {
@@ -65,6 +70,7 @@ impl StandaloneConfig {
             watch_broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             tls: None,
+            self_signed_tls: None,
         }
     }
 

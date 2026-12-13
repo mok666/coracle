@@ -9,6 +9,7 @@
 pub mod auth;
 pub mod clock;
 pub mod config;
+pub mod data_dir_lock;
 pub mod kubeconfig;
 pub mod patch;
 pub mod server;
@@ -21,6 +22,7 @@ pub mod wire;
 pub use auth::StaticTokenAuthenticator;
 pub use clock::{ClockMode, RuntimeClock};
 pub use config::StandaloneConfig;
+pub use data_dir_lock::DataDirLock;
 pub use kubeconfig::{generate_kubeconfig, read_token_source};
 pub use server::{start_server, RunningServer, StandaloneRuntime};
 pub use sqlite_store::SqliteClusterStore;

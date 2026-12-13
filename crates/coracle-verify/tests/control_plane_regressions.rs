@@ -29,6 +29,8 @@ struct Persisted {
     fail_saves: u32,
     saves: u32,
     saved: Option<SupervisorState>,
+    /// Number of `BindPod` intents in each successful save, in order.
+    bind_counts: Vec<usize>,
 }
 
 /// In-memory store whose supervisor-state saves can be made to fail.
@@ -70,6 +72,12 @@ impl StateStorePort for FlakyStore {
             });
         }
         p.saves += 1;
+        let binds = state
+            .intents
+            .iter()
+            .filter(|i| matches!(i, FacetIntent::BindPod { .. }))
+            .count();
+        p.bind_counts.push(binds);
         p.saved = Some(state.clone());
         Ok(())
     }
@@ -769,4 +777,122 @@ fn watch_rejects_future_rv_and_orders_initial_snapshot() {
     let snap = cp.watch_snapshot(&ADMIN, &opts).unwrap();
     let names: Vec<&str> = snap.items.iter().map(|o| o.meta().name.as_str()).collect();
     assert_eq!(names, ["z", "a"], "increasing RV, not name order");
+}
+
+/// Cluster with one Ready node `n1` (fresh heartbeat Lease) and `pods` Pending Pods.
+fn cluster_with_pending_pods(pods: usize) -> (Cp, Rc<RefCell<Persisted>>) {
+    let (mut cp, persisted) = make_cp();
+    let node_caller = CallerIdentity::Node("n1".to_owned());
+    cp.create(&ADMIN, ns("default", &[])).unwrap();
+    cp.create(&ADMIN, ns("kube-node-lease", &[])).unwrap();
+    cp.create(&node_caller, node("n1")).unwrap();
+    let KubeObject::Lease(mut l) = lease("kube-node-lease", "n1", &[]) else {
+        unreachable!()
+    };
+    l.renew_time_ms = cp.clock().now_millis();
+    cp.create(&node_caller, KubeObject::Lease(l)).unwrap();
+    for i in 0..pods {
+        cp.create(&ADMIN, pod("default", &format!("p{i}"))).unwrap();
+    }
+    (cp, persisted)
+}
+
+/// A placement batch is one durable transition: the reservations and their BindPod
+/// intents are persisted together, once per pass, not once per Pod.
+#[test]
+fn placement_batch_is_persisted_once_per_pass() {
+    let mut per_pass = Vec::new();
+    for pods in [1usize, 8] {
+        let (mut cp, persisted) = cluster_with_pending_pods(pods);
+        let before = persisted.borrow().bind_counts.len();
+        assert_eq!(cp.schedule_pending_pods().unwrap().len(), pods);
+        // Saves that grew the set of durable BindPod intents (the scheduler's); the
+        // facet reconciler's later saves only shrink it as binds are applied.
+        let p = persisted.borrow();
+        let mut prev = p
+            .bind_counts
+            .get(before.wrapping_sub(1))
+            .copied()
+            .unwrap_or(0);
+        let mut growing = Vec::new();
+        for &c in &p.bind_counts[before..] {
+            if c > prev {
+                growing.push(c);
+            }
+            prev = c;
+        }
+        assert_eq!(
+            growing,
+            vec![pods],
+            "all {pods} binds become durable in one save"
+        );
+        per_pass.push(growing.len());
+    }
+    assert_eq!(
+        per_pass[0], per_pass[1],
+        "saves do not scale with the batch size"
+    );
+}
+
+/// If persisting the batch fails, both halves are rolled back: no Pod is left reserved
+/// without a BindPod to apply it, and the next pass schedules every Pod again.
+#[test]
+fn failed_placement_persist_rolls_back_reservations_and_intents() {
+    let (mut cp, persisted) = cluster_with_pending_pods(3);
+    persisted.borrow_mut().fail_saves = 1;
+    assert!(cp.schedule_pending_pods().is_err());
+    for i in 0..3 {
+        let name = format!("p{i}");
+        assert_eq!(cp.authoritative_binding("default", &name), None, "{name}");
+        let KubeObject::Pod(p) = cp
+            .get(
+                &ADMIN,
+                &ResourceKey::namespaced(ResourceKind::Pod, "default", &name),
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(p.spec.node_name, None);
+    }
+    assert!(!cp
+        .pending_intents()
+        .iter()
+        .any(|i| matches!(i, FacetIntent::BindPod { .. })));
+
+    let scheduled = cp.schedule_pending_pods().unwrap();
+    assert_eq!(scheduled.len(), 3, "the next pass retries every Pod");
+    for i in 0..3 {
+        assert_eq!(
+            cp.authoritative_binding("default", &format!("p{i}")),
+            Some("n1")
+        );
+    }
+}
+
+/// An explicitly empty `preconditions.uid` is invalid (422) in the core itself, not
+/// "no precondition": nothing is deleted.
+#[test]
+fn empty_uid_precondition_is_rejected_by_the_core() {
+    let (mut cp, _) = make_cp();
+    cp.create(&ADMIN, ns("team", &[])).unwrap();
+    cp.create(&ADMIN, cm("team", "c", &[], &[])).unwrap();
+    cp.create(&ADMIN, pod("team", "p")).unwrap();
+    let empty = DeletePreconditions {
+        uid: Some(String::new()),
+        resource_version: None,
+    };
+    let err = cp
+        .delete_object_with(&ADMIN, &key_cm("team", "c"), &empty)
+        .unwrap_err();
+    assert_eq!(err.status_code(), 422);
+    assert!(cp.get(&ADMIN, &key_cm("team", "c")).is_ok());
+    let pod_key = ResourceKey::namespaced(ResourceKind::Pod, "team", "p");
+    assert_eq!(
+        cp.delete_object_with(&ADMIN, &pod_key, &empty)
+            .unwrap_err()
+            .status_code(),
+        422
+    );
+    assert!(cp.get(&ADMIN, &pod_key).is_ok());
 }

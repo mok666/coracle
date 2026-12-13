@@ -35,6 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::auth::StaticTokenAuthenticator;
 use crate::clock::RuntimeClock;
 use crate::config::StandaloneConfig;
+use crate::data_dir_lock::DataDirLock;
 use crate::patch::{apply_patch, PatchKind};
 use crate::sqlite_store::SqliteClusterStore;
 use crate::wasm_facet::WasmtimeFacetSupervisor;
@@ -63,46 +64,6 @@ pub struct StandaloneRuntime {
     pub cp: Arc<Mutex<StandaloneControlPlane>>,
     auth: Arc<StaticTokenAuthenticator>,
     shutdown: watch::Receiver<bool>,
-    /// Exclusive ownership of the data directory. Declared after `cp`, so it is released
-    /// only once the last runtime handle (and with it every SQLite store) is gone.
-    _data_dir_lock: Arc<DataDirLock>,
-}
-
-/// OS-level exclusive lock on `<data-dir>/.coracle.lock`, held for the runtime's lifetime.
-///
-/// Two Supervisors on one data directory would allocate the same resourceVersions from
-/// separate caches and overwrite each other's reconciliation snapshots, so a second
-/// process is refused *before* it opens (let alone replays) any state.
-#[derive(Debug)]
-struct DataDirLock {
-    _file: std::fs::File,
-}
-
-impl DataDirLock {
-    fn acquire(data_dir: &std::path::Path) -> Result<Self, ApiError> {
-        std::fs::create_dir_all(data_dir)
-            .map_err(|e| startup_err("cannot create the data directory", e))?;
-        let path = data_dir.join(".coracle.lock");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| startup_err("cannot open the data directory lock", e))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(ApiError::Invalid {
-                reason: format!(
-                    "data directory {} is already in use by another coracle-local process",
-                    data_dir.display()
-                ),
-            }),
-            Err(std::fs::TryLockError::Error(e)) => {
-                Err(startup_err("cannot lock the data directory", e))
-            }
-        }
-    }
 }
 
 /// Handle to a running `coracle-local` TCP server instance.
@@ -181,7 +142,10 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
                 .to_owned(),
         });
     }
-    if config.tls.is_none() && !config.bind_addr.ip().is_loopback() {
+    if config.tls.is_none()
+        && config.self_signed_tls.is_none()
+        && !config.bind_addr.ip().is_loopback()
+    {
         return Err(ApiError::Invalid {
             reason: format!(
                 "refusing plain HTTP on non-loopback address {}: bearer tokens would cross \
@@ -190,7 +154,19 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
             ),
         });
     }
-    let tls_acceptor = match &config.tls {
+    // Exclusive data-directory ownership is taken before anything under it is created,
+    // opened or replayed: that includes the self-signed TLS material, so two processes
+    // racing on a fresh directory can never mint (and serve) two different CAs.
+    let data_dir_lock = Arc::new(DataDirLock::acquire(&config.data_dir)?);
+    let tls_material = match (&config.tls, &config.self_signed_tls) {
+        (Some(material), _) => Some(material.clone()),
+        (None, Some(sans)) => Some(
+            crate::tls::ensure_self_signed(&config.data_dir, config.bind_addr.ip(), sans)
+                .map_err(|e| startup_err("cannot prepare the self-signed TLS material", e))?,
+        ),
+        (None, None) => None,
+    };
+    let tls_acceptor = match &tls_material {
         Some(material) => Some(tokio_rustls::TlsAcceptor::from(
             material
                 .server_config()
@@ -198,25 +174,25 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
         )),
         None => None,
     };
-    let ca_pem = config.tls.as_ref().map(|m| m.ca_pem.clone());
-    // Exclusive data-directory ownership is taken before any store is opened/replayed.
-    let data_dir_lock = Arc::new(DataDirLock::acquire(&config.data_dir)?);
+    let ca_pem = tls_material.as_ref().map(|m| m.ca_pem.clone());
 
     let cluster_db = config.data_dir.join("cluster.sqlite");
     let facets_dir = config.data_dir.join("facets");
 
-    let store = SqliteClusterStore::open(&cluster_db)?;
+    let mut store = SqliteClusterStore::open(&cluster_db)?;
+    store.hold_data_dir_lock(Arc::clone(&data_dir_lock));
     let mut watch_bus = BroadcastWatchBus::with_byte_limit(
         config.watch_history_limit,
         config.watch_history_byte_limit,
         config.watch_broadcast_capacity,
     );
     watch_bus.set_floor(store.current_rv());
-    let facets = WasmtimeFacetSupervisor::new(
+    let mut facets = WasmtimeFacetSupervisor::new(
         &facets_dir,
         &config.wasm_module_path,
         config.facet_fuel_limit,
     )?;
+    facets.hold_data_dir_lock(data_dir_lock);
     let clock = RuntimeClock::from_mode(config.clock);
 
     let mut cp = ControlPlane::new(store, watch_bus, clock, facets, config.role_bindings);
@@ -241,7 +217,6 @@ pub async fn start_server(config: StandaloneConfig) -> Result<RunningServer, Api
         cp: Arc::new(Mutex::new(cp)),
         auth: Arc::new(config.authenticator),
         shutdown: shutdown_rx,
-        _data_dir_lock: data_dir_lock,
     };
 
     let router = build_router(runtime.clone(), config.max_request_body_bytes);
@@ -461,6 +436,27 @@ fn item_routes(
     }
 }
 
+/// Server-side dry-run (`?dryRun=All`, e.g. `kubectl --dry-run=server`) is not
+/// implemented: refuse it on every mutating request rather than performing the real write.
+async fn reject_dry_run(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mutating = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if mutating {
+        let dry_run = req.uri().query().is_some_and(|q| {
+            q.split('&').any(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                k == "dryRun" && !v.is_empty()
+            })
+        });
+        if dry_run {
+            return error_response(&HttpError::bad_request("dryRun is not supported"));
+        }
+    }
+    next.run(req).await
+}
+
 fn build_router(state: StandaloneRuntime, max_body: usize) -> Router {
     let mut router: Router<StandaloneRuntime> = Router::new()
         .route("/healthz", get(health_ok))
@@ -544,6 +540,7 @@ fn build_router(state: StandaloneRuntime, max_body: usize) -> Router {
             ))
         })
         .layer(DefaultBodyLimit::max(max_body))
+        .layer(axum::middleware::from_fn(reject_dry_run))
         .with_state(state)
 }
 
@@ -961,23 +958,34 @@ fn update_pod(
             "spec.nodeName is immutable (Pods are bound by the scheduler)",
         ));
     }
+    // Set difference in O(n + m): finalizer lists are client-controlled and unbounded
+    // in length, so a quadratic `Vec::contains` scan would be a CPU amplification vector.
+    let new_set: std::collections::HashSet<&str> =
+        new.meta.finalizers.iter().map(String::as_str).collect();
+    let cur_set: std::collections::HashSet<&str> =
+        cur.meta.finalizers.iter().map(String::as_str).collect();
     let removed: Vec<String> = cur
         .meta
         .finalizers
         .iter()
-        .filter(|f| !new.meta.finalizers.contains(f))
+        .filter(|f| !new_set.contains(f.as_str()))
         .cloned()
         .collect();
     let added = new
         .meta
         .finalizers
         .iter()
-        .any(|f| !cur.meta.finalizers.contains(f));
+        .any(|f| !cur_set.contains(f.as_str()));
     let mut normalized = new.clone();
     normalized.meta.finalizers.clone_from(&cur.meta.finalizers);
     normalized.meta.resource_version = cur.meta.resource_version;
     normalized.phase = cur.phase;
-    let other_changes = normalized != cur;
+    // Compare the wire spec by meaning: a Pod stored in the legacy form (empty
+    // `wire_spec_json`) equals the spec its own encoding round-trips to.
+    let mut cur_cmp = cur.clone();
+    cur_cmp.spec.wire_spec_json = crate::wire::canonical_wire_spec_json(&cur);
+    normalized.spec.wire_spec_json = crate::wire::canonical_wire_spec_json(&normalized);
+    let other_changes = normalized != cur_cmp;
 
     if !removed.is_empty() && !added && !other_changes {
         // Finalizer removal: one atomic core CAS write for every removed Finalizer; the
@@ -1075,12 +1083,28 @@ fn parse_delete_options(body: &[u8]) -> Result<DeletePreconditions, HttpError> {
             ));
         }
     }
+    // dry-run is not implemented: refuse it before anything is deleted instead of
+    // silently performing the real deletion.
+    match opts.get("dryRun") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(v)) if v.is_empty() => {}
+        Some(Value::Array(_)) => {
+            return Err(HttpError::bad_request("dryRun is not supported"));
+        }
+        Some(_) => return Err(HttpError::bad_request("dryRun must be a list")),
+    }
     let mut out = DeletePreconditions::default();
     match opts.get("preconditions") {
         None | Some(Value::Null) => {}
         Some(Value::Object(pre)) => {
             match pre.get("uid") {
                 None | Some(Value::Null) => {}
+                // An explicit empty uid is a malformed precondition, not "no uid".
+                Some(Value::String(uid)) if uid.is_empty() => {
+                    return Err(HttpError::bad_request(
+                        "preconditions.uid must not be empty",
+                    ))
+                }
                 Some(Value::String(uid)) => out.uid = Some(uid.clone()),
                 Some(_) => {
                     return Err(HttpError::bad_request("preconditions.uid must be a string"))
@@ -1088,6 +1112,12 @@ fn parse_delete_options(body: &[u8]) -> Result<DeletePreconditions, HttpError> {
             }
             match pre.get("resourceVersion") {
                 None | Some(Value::Null) => {}
+                // An explicit empty resourceVersion must not become an unconditional delete.
+                Some(Value::String(rv)) if rv.is_empty() => {
+                    return Err(HttpError::bad_request(
+                        "preconditions.resourceVersion must not be empty",
+                    ))
+                }
                 Some(Value::String(rv)) => out.resource_version = parse_rv(rv)?,
                 Some(_) => {
                     return Err(HttpError::bad_request(

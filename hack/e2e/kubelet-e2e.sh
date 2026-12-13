@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 実 kubelet を coracle-local(Standalone 隔離ランタイム、自己署名 TLS)へつなぎ、
-# runbook の手順どおりに Node 登録・Ready・heartbeat Lease の更新・子 Facet の SQLite を確かめる。
+# Plan 0001 の Scenario 1〜5 を実 kubelet 1 台で確かめる(Phase 1b の完了条件)。
+#   S1: Node 登録・Ready・heartbeat Lease の更新、kubelet 停止後の NotReady への収束
+#   S2: Pod 作成 → Scheduler の割り当て → kubelet が Watch で受けてコンテナを実際に起動し Running
+#   S3: Finalizer 付き Pod の削除と、coracle-local の再起動をはさんだ GC の収束
+#   S4: ノードのトークンで他 Node・参照されていない Secret が 403(fail-closed)
+#   S5: 古い resourceVersion の更新が 409、Watch の欠落なき再開、再起動前の RV からの Watch が 410
 # Linux(root で kubelet を動かせ、containerd の CRI が有効な環境)で実行する。
 set -euo pipefail
 trap 'echo "ERROR: line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
@@ -25,27 +30,75 @@ ${ADMIN_TOKEN},admin,1,"system:masters"
 ${NODE_TOKEN},system:node:${NODE},2,"system:nodes"
 CSV
 
-"$BIN" --bind "$ADDR" --data-dir "$WORK/data" --wasm-path "$WASM" \
-  --token-auth-file "$WORK/tokens.csv" >"$WORK/coracle.log" 2>&1 &
-CORACLE_PID=$!
+CORACLE_PID=""
+start_coracle() {
+  "$BIN" --bind "$ADDR" --data-dir "$WORK/data" --wasm-path "$WASM" \
+    --token-auth-file "$WORK/tokens.csv" >>"$WORK/coracle.log" 2>&1 &
+  CORACLE_PID=$!
+}
+stop_coracle() {
+  kill "$CORACLE_PID" 2>/dev/null || true
+  wait "$CORACLE_PID" 2>/dev/null || true
+  CORACLE_PID=""
+}
+wait_healthy() {
+  for _ in $(seq 1 60); do
+    [ -s "$WORK/data/tls/ca.crt" ] && curl -fsS --cacert "$WORK/data/tls/ca.crt" "https://${ADDR}/healthz" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  echo "ERROR: coracle-local did not become healthy"; return 1
+}
+start_coracle
 KUBELET_PID=""
+WATCH_PID=""
 cleanup() {
   status=$?
+  if [ -n "$WATCH_PID" ]; then kill "$WATCH_PID" 2>/dev/null || true; fi
   if [ -n "$KUBELET_PID" ]; then sudo kill "$KUBELET_PID" 2>/dev/null || true; fi
-  kill "$CORACLE_PID" 2>/dev/null || true
+  if [ -n "$CORACLE_PID" ]; then kill "$CORACLE_PID" 2>/dev/null || true; fi
   if [ "$status" -ne 0 ]; then
     echo "----- coracle-local log -----"; tail -n 200 "$WORK/coracle.log" || true
     echo "----- kubelet log -----"; sudo tail -n 300 "$WORK/kubelet.log" || true
+    echo "----- pods -----"; api "https://${ADDR}/api/v1/namespaces/e2e/pods" 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, node: .spec.nodeName, phase: .status.phase, del: .metadata.deletionTimestamp}' || true
   fi
 }
 trap cleanup EXIT
 
-for _ in $(seq 1 60); do
-  [ -s "$WORK/data/tls/ca.crt" ] && curl -fsS --cacert "$WORK/data/tls/ca.crt" "https://${ADDR}/healthz" >/dev/null 2>&1 && break
-  sleep 1
-done
+wait_healthy
 CA="$WORK/data/tls/ca.crt"
 api() { curl -fsS --cacert "$CA" -H "Authorization: Bearer ${ADMIN_TOKEN}" "$@"; }
+node_api() { curl -fsS --cacert "$CA" -H "Authorization: Bearer ${NODE_TOKEN}" "$@"; }
+# HTTP の状態コードだけを返す(1 個目の引数はトークン)。
+code_of() { local tok=$1; shift; curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" -H "Authorization: Bearer ${tok}" "$@"; }
+expect_code() {
+  local want=$1 what=$2; shift 2
+  local got; got=$(code_of "$@")
+  [ "$got" = "$want" ] || { echo "ERROR: ${what}: want HTTP ${want}, got ${got}"; exit 1; }
+  echo "ok: ${what} -> ${got}"
+}
+json_post() { api -X POST -H 'Content-Type: application/json' "$1" -d "$2"; }
+# kubelet が containerd に作った、Pod 名のラベルを持つコンテナの数。
+pod_containers() {
+  local n=0 id
+  for id in $(sudo ctr -n k8s.io containers ls -q); do
+    if [ "$(sudo ctr -n k8s.io containers info "$id" | jq -r '.Labels["io.kubernetes.pod.name"] // empty')" = "$1" ]; then
+      n=$((n + 1))
+    fi
+  done
+  echo "$n"
+}
+pod_url() { echo "https://${ADDR}/api/v1/namespaces/e2e/pods/$1"; }
+wait_pod_running() {
+  local name=$1 pod phase node
+  for _ in $(seq 1 180); do
+    if pod=$(api "$(pod_url "$name")" 2>/dev/null); then
+      phase=$(jq -r '.status.phase' <<<"$pod"); node=$(jq -r '.spec.nodeName // empty' <<<"$pod")
+      if [ "$phase" = "Running" ] && [ "$node" = "$NODE" ]; then echo "Pod ${name} is Running on ${node}"; return 0; fi
+    fi
+    sleep 1
+  done
+  echo "ERROR: Pod ${name} did not reach Running on ${NODE}"; api "$(pod_url "$name")" | jq . || true; return 1
+}
 
 # トークンは引数に出さず、標準入力から渡す。
 printf '%s\n' "$NODE_TOKEN" | "$BIN" --bind "$ADDR" --data-dir "$WORK/data" \
@@ -106,20 +159,131 @@ fi
 # 匿名(トークン無し)は認可で 403、未登録トークンは認証で 401。
 code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" "https://${ADDR}/api/v1/nodes")
 [ "$code" = "403" ] || { echo "ERROR: anonymous request returned $code"; exit 1; }
-code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" -H "Authorization: Bearer admin" "https://${ADDR}/api/v1/nodes")
-[ "$code" = "401" ] || { echo "ERROR: unregistered token returned $code"; exit 1; }
+expect_code 401 "unregistered token" admin "https://${ADDR}/api/v1/nodes"
 
 # 子 Facet の SQLite は Namespace を作ると現れる。
-api -X POST -H 'Content-Type: application/json' "https://${ADDR}/api/v1/namespaces" \
-  -d '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"e2e"}}' >/dev/null
+json_post "https://${ADDR}/api/v1/namespaces" \
+  '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"e2e"}}' >/dev/null
 [ -f "$WORK/data/facets/ns-e2e.sqlite" ] || { echo "ERROR: facets/ns-e2e.sqlite missing"; ls -l "$WORK/data/facets" || true; exit 1; }
+
+PAUSE_IMAGE="${PAUSE_IMAGE:-registry.k8s.io/pause:3.10}"
+pod_json() { # name, finalizers(JSON 配列), volumes(JSON 配列)
+  cat <<JSON
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"$1","namespace":"e2e","finalizers":$2},
+ "spec":{"containers":[{"name":"app","image":"${PAUSE_IMAGE}"}],"volumes":$3,
+         "enableServiceLinks":false,"automountServiceAccountToken":false,
+         "terminationGracePeriodSeconds":1}}
+JSON
+}
+
+echo "=== Scenario 2: Pod creation converges to Running through the kubelet's Watch ==="
+secret_url="https://${ADDR}/api/v1/namespaces/e2e/secrets"
+json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"app-ref","namespace":"e2e"},"data":{"k":"dmFsdWU="}}' >/dev/null
+json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"unrelated","namespace":"e2e"},"data":{"k":"c2VjcmV0"}}' >/dev/null
+# kubelet と同じ fieldSelector の Watch を横で取り、Running への遷移が Watch で届くことも見る。
+api -N "https://${ADDR}/api/v1/namespaces/e2e/pods?watch=true&fieldSelector=spec.nodeName%3D${NODE}" \
+  >"$WORK/pod-watch.log" 2>/dev/null &
+WATCH_PID=$!
+json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" \
+  "$(pod_json web '[]' '[{"name":"ref","secret":{"secretName":"app-ref"}}]')" >/dev/null
+wait_pod_running web
+[ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: no containerd container for Pod web"; sudo ctr -n k8s.io containers ls || true; exit 1; }
+echo "containerd runs Pod web's container"
+grep -q '"type":"ADDED"' "$WORK/pod-watch.log" && grep -q '"phase":"Running"' "$WORK/pod-watch.log" \
+  || { echo "ERROR: the spec.nodeName Watch did not deliver the Running Pod"; cat "$WORK/pod-watch.log"; exit 1; }
+kill "$WATCH_PID" 2>/dev/null || true; WATCH_PID=""
+
+echo "=== Scenario 4: NodeRestriction is fail-closed for the kubelet's token ==="
+expect_code 200 "node reads its own Node" "$NODE_TOKEN" "https://${ADDR}/api/v1/nodes/${NODE}"
+expect_code 403 "node reads another Node" "$NODE_TOKEN" "https://${ADDR}/api/v1/nodes/worker-2"
+expect_code 403 "node reads another node's Lease" "$NODE_TOKEN" "https://${ADDR}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-2"
+expect_code 200 "node reads a Secret its Pod references" "$NODE_TOKEN" "${secret_url}/app-ref"
+expect_code 403 "node reads an unreferenced Secret" "$NODE_TOKEN" "${secret_url}/unrelated"
+expect_code 403 "node lists every Secret" "$NODE_TOKEN" "${secret_url}"
+if node_api "${secret_url}/unrelated" 2>/dev/null | grep -q 'c2VjcmV0'; then
+  echo "ERROR: unreferenced Secret data leaked to the node"; exit 1
+fi
+
+echo "=== Scenario 5: CAS conflicts and Watch resume ==="
+cm_url="https://${ADDR}/api/v1/namespaces/e2e/configmaps"
+cm=$(json_post "$cm_url" '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cas","namespace":"e2e"},"data":{"v":"0"}}')
+rv0=$(jq -r '.metadata.resourceVersion' <<<"$cm")
+api -X PUT -H 'Content-Type: application/json' "${cm_url}/cas" \
+  -d "$(jq -c '.data.v="1"' <<<"$cm")" >/dev/null
+expect_code 409 "update with a stale resourceVersion" "$ADMIN_TOKEN" -X PUT -H 'Content-Type: application/json' \
+  "${cm_url}/cas" -d "$(jq -c '.data.v="2"' <<<"$cm")"
+[ "$(api "${cm_url}/cas" | jq -r '.data.v')" = "1" ] || { echo "ERROR: the stale update was applied"; exit 1; }
+# rv0 から再開した Watch は、その後の変更を欠落も逆転もなく届ける。
+api -N --max-time 5 "${cm_url}?watch=true&resourceVersion=${rv0}" >"$WORK/cm-watch.log" 2>/dev/null &
+resume_pid=$!
+sleep 1
+for n in a b c; do
+  json_post "$cm_url" "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"w-${n}\",\"namespace\":\"e2e\"}}" >/dev/null
+done
+wait "$resume_pid" 2>/dev/null || true
+got=$(jq -r '"\(.type) \(.object.metadata.name)"' "$WORK/cm-watch.log" | tr '\n' ',')
+[ "$got" = "MODIFIED cas,ADDED w-a,ADDED w-b,ADDED w-c," ] \
+  || { echo "ERROR: resumed Watch delivered [$got]"; exit 1; }
+rvs=$(jq -r '.object.metadata.resourceVersion' "$WORK/cm-watch.log" | tr '\n' ' ')
+sort -n -C <<<"$(tr ' ' '\n' <<<"$rvs" | sed '/^$/d')" || { echo "ERROR: Watch RVs out of order: $rvs"; exit 1; }
+echo "resumed Watch: $got (rv $rvs)"
+rv_before_restart=$(api "${cm_url}/cas" | jq -r '.metadata.resourceVersion')
+
+echo "=== Scenario 3: Finalizer + partial failure (coracle-local restart) converge to GC ==="
+json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" "$(pod_json gc '["e2e.coracle.dev/hold"]' '[]')" >/dev/null
+wait_pod_running gc
+term=$(api -X DELETE "$(pod_url gc)")
+[ "$(jq -r '.metadata.deletionTimestamp // empty' <<<"$term")" != "" ] || { echo "ERROR: DELETE did not mark Pod gc terminating"; exit 1; }
+# kubelet が Watch で削除を受け、コンテナを実際に止める。
+for _ in $(seq 1 90); do [ "$(pod_containers gc)" = "0" ] && break; sleep 1; done
+[ "$(pod_containers gc)" = "0" ] || { echo "ERROR: kubelet did not stop Pod gc's containers"; exit 1; }
+echo "kubelet stopped Pod gc's containers; the Finalizer still holds the object"
+[ "$(api "$(pod_url gc)" | jq -r '.metadata.finalizers[0]')" = "e2e.coracle.dev/hold" ]
+# 部分障害: Finalizer が残ったまま親 Supervisor を落として起こし直す。
+stop_coracle
+start_coracle
+wait_healthy
+echo "coracle-local restarted on the same data directory"
+api "$(pod_url gc)" | jq -e '.metadata.deletionTimestamp != null' >/dev/null
+api -X PATCH -H 'Content-Type: application/merge-patch+json' "$(pod_url gc)" \
+  -d '{"metadata":{"finalizers":null}}' >/dev/null
+gone=""
+for _ in $(seq 1 60); do
+  if [ "$(code_of "$ADMIN_TOKEN" "$(pod_url gc)")" = "404" ]; then gone=1; break; fi
+  sleep 1
+done
+[ -n "$gone" ] || { echo "ERROR: Pod gc was not garbage collected after the restart"; exit 1; }
+echo "Pod gc was garbage collected after the restart"
+
+echo "=== Scenario 5 (cont.): Watch from a pre-restart resourceVersion is 410 Gone ==="
+gone_body=$(curl -s --max-time 5 --cacert "$CA" -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+  -w '\n%{http_code}' "${cm_url}?watch=true&resourceVersion=${rv0}" || true)
+if ! grep -q '"code":410' <<<"$gone_body" && [ "$(tail -n1 <<<"$gone_body")" != "410" ]; then
+  echo "ERROR: Watch from pre-restart rv ${rv0} (current before restart ${rv_before_restart}) was not 410: $gone_body"; exit 1
+fi
+echo "pre-restart Watch cursor -> 410 Gone"
+
+echo "=== Scenario 2 (cont.): the kubelet reconnected and keeps Pod web Running ==="
+wait_pod_running web
+[ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: Pod web's container is gone after the restart"; exit 1; }
+
 # kubelet は CSINode を初期化できないと約 16 秒で終了する。起動から十分たった今も動いていて、
 # 自分の CSINode を作れていること。
-sleep 20
 sudo kill -0 "$KUBELET_PID" || { echo "ERROR: kubelet exited"; exit 1; }
 api "https://${ADDR}/apis/storage.k8s.io/v1/csinodes/${NODE}" >/dev/null \
   || { echo "ERROR: CSINode ${NODE} was not created"; exit 1; }
 if sudo grep -q 'Failed to initialize CSINode' "$WORK/kubelet.log"; then
   echo "ERROR: kubelet could not initialize its CSINode"; exit 1
 fi
-echo "kubelet e2e passed"
+
+echo "=== Scenario 1 (cont.): a silent kubelet converges to NotReady ==="
+sudo kill "$KUBELET_PID"; KUBELET_PID=""
+not_ready=""
+for _ in $(seq 1 120); do
+  ready=$(api "https://${ADDR}/api/v1/nodes/${NODE}" | jq -r '.status.conditions[]? | select(.type=="Ready") | .status')
+  if [ "$ready" != "True" ]; then not_ready="$ready"; break; fi
+  sleep 1
+done
+[ -n "$not_ready" ] || { echo "ERROR: Node ${NODE} stayed Ready after its kubelet stopped"; exit 1; }
+echo "Node ${NODE} converged to Ready=${not_ready}"
+echo "kubelet e2e passed (Scenarios 1-5)"

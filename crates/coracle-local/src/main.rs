@@ -133,25 +133,22 @@ async fn main() {
     config.authenticator = StaticTokenAuthenticator::from_csv(&text)
         .unwrap_or_else(|e| usage_exit(&format!("invalid token file: {e}")));
 
-    config.tls = match (tls.insecure_plaintext, tls.cert, tls.key) {
-        (true, None, None) => None,
+    // Self-signed material lives under the data directory, so it is minted by
+    // `start_server` only after the data-directory lock is held.
+    match (tls.insecure_plaintext, tls.cert, tls.key) {
+        (true, None, None) => {}
         (true, _, _) => {
             usage_exit("--insecure-plaintext cannot be combined with --tls-cert/--tls-key")
         }
-        (false, Some(cert), Some(key)) => Some(
-            TlsMaterial::from_files(&cert, &key, tls.ca.as_deref())
-                .unwrap_or_else(|e| usage_exit(&e)),
-        ),
-        (false, None, None) => Some(
-            coracle_local::tls::ensure_self_signed(
-                &config.data_dir,
-                config.bind_addr.ip(),
-                &tls.sans,
-            )
-            .unwrap_or_else(|e| usage_exit(&e)),
-        ),
+        (false, Some(cert), Some(key)) => {
+            config.tls = Some(
+                TlsMaterial::from_files(&cert, &key, tls.ca.as_deref())
+                    .unwrap_or_else(|e| usage_exit(&e)),
+            );
+        }
+        (false, None, None) => config.self_signed_tls = Some(tls.sans),
         (false, _, _) => usage_exit("--tls-cert and --tls-key must be given together"),
-    };
+    }
 
     match start_server(config).await {
         Ok(srv) => {
