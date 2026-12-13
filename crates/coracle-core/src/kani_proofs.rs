@@ -11,7 +11,7 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::{parse_pair_borrowed, FieldSelector, LabelSelector};
+use crate::selector::{parse_pair_borrowed, visit_selector_clauses};
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -161,28 +161,50 @@ fn proof_p6_selectors_panic_free() {
     }
 }
 
-/// P6: The *public* selector parsers (`FieldSelector::parse` / `LabelSelector::parse`) —
-/// the exact entry points reached from untrusted `fieldSelector` / `labelSelector` query
-/// strings — are panic-free across every 3-byte ASCII input (covers separators `,`, `=`,
-/// `==`, `!=`, whitespace trimming, empty clauses and missing operators). Complements the
-/// wider 4-byte `parse_pair_borrowed` harness above.
+/// Symbolic token alphabet for the selector harness: every selector operator and separator,
+/// ASCII whitespace, an ASCII identifier byte and 2-byte / 3-byte UTF-8 scalars (so multi-byte
+/// boundaries next to `,` / `=` / `!=` are explored).
+const SELECTOR_TOKENS: [&str; 8] = ["a", ",", "=", "!", " ", "\u{e9}", "\u{65e5}", "=="];
+
+/// P6: The selector clause visitor behind the public `FieldSelector::parse` /
+/// `LabelSelector::parse` (the entry points reached from untrusted `fieldSelector` /
+/// `labelSelector` query strings) is panic-free on every concatenation of four symbolic
+/// tokens — multi-clause inputs (`a=a,a`), every operator form, whitespace trimming, empty
+/// clauses, missing operators and multi-byte UTF-8 adjacent to separators — and every
+/// accepted clause has a non-empty key whose slices lie inside the input. The public
+/// parsers add only `to_owned` + `push` on top of this visitor.
 #[kani::proof]
-#[kani::unwind(6)]
-fn proof_p6_public_selector_parsers_panic_free() {
-    let bytes: [u8; 3] = kani::any();
-    kani::assume(bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii());
-    if let Ok(input) = core::str::from_utf8(&bytes) {
-        if let Ok(fs) = FieldSelector::parse(input) {
-            for r in &fs.requirements {
-                assert!(!r.field.is_empty());
-            }
+#[kani::unwind(14)]
+fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
+    let mut buf = [0u8; 12];
+    let mut len = 0usize;
+    let mut t = 0usize;
+    while t < 4 {
+        let choice: usize = kani::any();
+        kani::assume(choice < SELECTOR_TOKENS.len());
+        let tok = SELECTOR_TOKENS[choice].as_bytes();
+        let mut j = 0usize;
+        while j < tok.len() {
+            buf[len] = tok[j];
+            len += 1;
+            j += 1;
         }
-        if let Ok(ls) = LabelSelector::parse(input) {
-            for r in &ls.requirements {
-                assert!(!r.key.is_empty());
-            }
-        }
+        t += 1;
     }
+    let Ok(input) = core::str::from_utf8(&buf[..len]) else {
+        unreachable!("concatenation of UTF-8 tokens is UTF-8");
+    };
+    let mut clauses = 0usize;
+    let base = input.as_ptr() as usize;
+    let _ = visit_selector_clauses(input, |k, v, _negated| {
+        assert!(!k.is_empty());
+        let k_off = k.as_ptr() as usize - base;
+        let v_off = v.as_ptr() as usize - base;
+        assert!(k_off + k.len() <= input.len());
+        assert!(v_off + v.len() <= input.len());
+        clauses += 1;
+    });
+    assert!(clauses <= 4);
 }
 
 /// P6: Non-interference proof — `SecretData` Debug/Display output is completely

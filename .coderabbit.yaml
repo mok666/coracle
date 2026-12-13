@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://storage.googleapis.com/coderabbit_public_assets/schema.v2.json
+#
+# CodeRabbit の設定(Copilot Code Review の代わりに Public OSS 無料枠で使う)。
+# レビューと要約は日本語で出す。Draft PR はレビューせず、Ready になった時点で自動レビューする。
+
+language: "ja-JP"
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    # Draft 中の細かな push でレビュー枠を浪費しない。Ready for review で自動レビューする。
+    drafts: false
+    base_branches:
+      - "main"
+  path_instructions:
+    - path: "crates/coracle-core/**"
+      instructions: |
+        coracle-core は純粋な関数コア(Functional Core)である。次を厳しく確認すること。
+        - ゼロ I/O: tokio、axum、rusqlite、wasmtime、reqwest、hyper、OS ファイル、システム時計、ネットワークに依存しない。副作用は必ずポート trait(StateStorePort、WatchBusPort、ClockPort、FacetSupervisorPort など)を通す。
+        - wasm32-unknown-unknown とネイティブの両方でビルドできる純粋性を保つ。
+        - `unsafe`、`unwrap`、`expect`、`panic!`、検査なしの整数演算を使わない(信頼できない入力でパニックしない。P6)。
+        - 分散不変条件: 永続 intent の UID 照合(再作成された同名オブジェクトに適用しない)、Finalizer が残る間は物理削除しない、CAS の 409、resourceVersion の厳密な単調増加(P1)、Watch の因果順序と 410(P2)、親と子 Facet の非原子的 GC の収束(P3)、Lease と単一束縛(P4)、NodeRestriction と RBAC のフェイルクローズ(P5)。
+        - Kani harness と stateright モデルの証明対象が後退していないか(公開 API を呼ぶ証明を軽量版に置き換えて範囲を縮めていないか)。
+        - Secret の値がログ、エラー、Watch の Bookmark に漏れないこと。
+    - path: "crates/coracle-local/**"
+      instructions: |
+        coracle-local は Adapter 2(Standalone 隔離ランタイム: axum + SQLite + wasmtime)である。次を厳しく確認すること。
+        - Kubernetes の wire-format 互換: apiVersion、kind、文字列の metadata.resourceVersion、`<Kind>List`、Watch のフレーム形式、Status オブジェクト、PATCH 3 方式(merge、strategic、JSON patch)の意味。オブジェクトの往復で情報(Pod spec の image など)を失わないこと。
+        - RBAC の最小権限: 各操作は自分の動詞だけで認可する(PUT は update、PATCH は patch、Watch は watch)。内部読み取りのために余分な get や list の権限を要求しない。
+        - DoS 防御: JSON Patch の膨張(copy による指数的増大)、本文と入れ子の上限、Watch の timeoutSeconds の上限と checked 演算、クライアント切断や shutdown 時の task・購読のリーク、読まないクライアントによる shutdown の停止。
+        - wasmtime の fuel 枯渇などで trap したゲストインスタンスは再利用せず破棄して作り直し、子 Facet の SQLite(永続状態)は保持すること。
+        - 子 Facet ごとに独立した SQLite を保ち、単一の共有 DB に戻さないこと。パストラバーサル(不正な Namespace 名)を防ぐこと。
+        - Kubernetes のドメインロジックをこのアダプタだけに実装せず、coracle-core に置くこと(両アダプタの対称性)。
+    - path: "spec/tla/**"
+      instructions: |
+        TLA+ 仕様(CoracleControlPlane.tla)と Rust 実装(coracle-core)の対応が一貫しているか確認すること。
+        特に GC キュー(parentGcQueue)が物理削除まで残る意味、Watch の因果順序と compaction、Lease の失効と単一束縛、abort() をはさむ非原子的な遷移が、実装の intent の扱いと食い違っていないか。
+        不変条件 P1〜P4 と liveness の性質が弱められていないかも見ること。
+    - path: ".github/workflows/**"
+      instructions: |
+        CI の抜け漏れを確認すること。
+        - DCO 検査の範囲: pull_request は base からの全コミット、push は before..sha(ゼロ SHA や force push を含む)を漏れなく検査しているか。
+        - fmt、clippy -D warnings、wasm32 ビルド、ゼロ I/O の依存検査、全テスト、Red Team、MBT、Kani、TLA+ TLC のゲートが外れたり弱められたりしていないか。
+        - permissions は最小(contents: read など)になっているか。外部 Action のピン留めとシークレットの扱いも見ること。
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
+      - "docs/plans/0001-coracle-mvp-control-plane.md"
+      - "docs/adr/**/*.md"

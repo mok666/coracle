@@ -17,15 +17,12 @@ pub struct FieldSelector {
 impl FieldSelector {
     /// Parses a comma-separated Kubernetes field selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let pairs = parse_selector_clauses(input)?;
-        let requirements = pairs
-            .into_iter()
-            .map(|(field, value, negated)| FieldRequirement {
-                field,
-                value,
+        let requirements =
+            parse_selector_clauses(input, |field, value, negated| FieldRequirement {
+                field: field.to_owned(),
+                value: value.to_owned(),
                 negated,
-            })
-            .collect();
+            })?;
         Ok(Self { requirements })
     }
 
@@ -70,15 +67,11 @@ pub struct LabelSelector {
 impl LabelSelector {
     /// Parses a comma-separated Kubernetes label selector string without panicking.
     pub fn parse(input: &str) -> Result<Self, ApiError> {
-        let pairs = parse_selector_clauses(input)?;
-        let requirements = pairs
-            .into_iter()
-            .map(|(key, value, negated)| LabelRequirement {
-                key,
-                value,
-                negated,
-            })
-            .collect();
+        let requirements = parse_selector_clauses(input, |key, value, negated| LabelRequirement {
+            key: key.to_owned(),
+            value: value.to_owned(),
+            negated,
+        })?;
         Ok(Self { requirements })
     }
 
@@ -97,19 +90,26 @@ impl LabelSelector {
     }
 }
 
-/// Panic-free ASCII byte-index selector parser.
+/// Panic-free ASCII byte-index selector clause visitor.
+///
+/// Splits `input` on `,`, validates every clause with [`parse_pair_borrowed`] and hands each
+/// `(key, value, negated)` triple to `visit` as borrowed slices. It never allocates on the
+/// happy path, so bounded model checking (Kani/CBMC) can cover arbitrary multi-clause and
+/// multi-byte UTF-8 inputs (Invariant P6). The public parsers only add `to_owned` + `push`
+/// on top of this function.
 ///
 /// Uses direct ASCII byte scanning (safe UTF-8 boundaries since `,`, `!`, `=` are single-byte
-/// ASCII) rather than `StrSearcher`/`memchr` so bounded model checking (Kani/CBMC) verifies
-/// arbitrary symbolic inputs cleanly and quickly.
-fn parse_selector_clauses(input: &str) -> Result<Vec<(String, String, bool)>, ApiError> {
+/// ASCII and never occur inside a multi-byte UTF-8 sequence).
+pub fn visit_selector_clauses<'a>(
+    input: &'a str,
+    mut visit: impl FnMut(&'a str, &'a str, bool),
+) -> Result<(), ApiError> {
     let trimmed = input.trim_ascii();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let bytes = trimmed.as_bytes();
-    let mut results = Vec::new();
     let mut start = 0usize;
     let mut idx = 0usize;
 
@@ -128,12 +128,22 @@ fn parse_selector_clauses(input: &str) -> Result<Vec<(String, String, bool)>, Ap
                     reason: "empty clause in selector".to_owned(),
                 });
             }
-            results.push(parse_pair(clause)?);
+            let (k, v, negated) = parse_pair_borrowed(clause)?;
+            visit(k, v, negated);
             start = idx.saturating_add(1);
         }
         idx = idx.saturating_add(1);
     }
 
+    Ok(())
+}
+
+fn parse_selector_clauses<T>(
+    input: &str,
+    mut make: impl FnMut(&str, &str, bool) -> T,
+) -> Result<Vec<T>, ApiError> {
+    let mut results = Vec::new();
+    visit_selector_clauses(input, |k, v, negated| results.push(make(k, v, negated)))?;
     Ok(results)
 }
 
@@ -195,11 +205,6 @@ pub fn parse_pair_borrowed(clause: &str) -> Result<(&str, &str, bool), ApiError>
     Err(ApiError::Invalid {
         reason: "missing operator in selector".to_owned(),
     })
-}
-
-fn parse_pair(clause: &str) -> Result<(String, String, bool), ApiError> {
-    let (k, v, negated) = parse_pair_borrowed(clause)?;
-    Ok((k.to_owned(), v.to_owned(), negated))
 }
 
 fn extract_field(obj: &KubeObject, field: &str) -> Option<String> {
