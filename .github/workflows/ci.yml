@@ -1,4 +1,4 @@
-name: Coracle CI (DCO, Rust, Wasm32, Kani, TLA+ TLC)
+name: Coracle CI (DCO, Rust, Wasm32, Cloudflare, Kani, TLA+ TLC)
 
 on:
   pull_request:
@@ -181,6 +181,88 @@ jobs:
 
       - name: Run real kubelet against coracle-local (Plan 0001 Scenarios 1-5)
         run: bash hack/e2e/kubelet-e2e.sh
+
+  cloudflare:
+    name: Adapter 1 Cloudflare (typecheck, lint, unit, workerd alarm, workerd E2E, Scenario 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: adapters/cloudflare
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cloudflare-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: adapters/cloudflare/package-lock.json
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build the shared coracle-wasm binary for the Worker
+        run: npm run build:wasm
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (Biome)
+        run: npm run lint
+
+      - name: Unit tests (guest ABI on Node)
+        run: npm test
+
+      - name: workerd tests (on-demand alarm, dead-man switch, intent and outbox retry)
+        run: npm run test:workers
+
+      - name: Build the Standalone runtime and the dual-adapter test
+        working-directory: .
+        run: cargo test -p coracle-local --test dual_adapter --no-run
+
+      - name: workerd E2E (Scenarios 1-5, Red Team, facet faults) and Scenario 6 equivalence
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx wrangler dev --env e2e --ip 127.0.0.1 --port 8787 > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
+          WRANGLER_PID=$!
+          trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 120); do
+            if curl -s -o /dev/null http://127.0.0.1:8787/version; then
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -s -o /dev/null http://127.0.0.1:8787/version; then
+            cat "$RUNNER_TEMP/wrangler-dev.log"
+            exit 1
+          fi
+          cd ../..
+          if ! CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
+            cargo test -p coracle-local --test dual_adapter -- --nocapture --test-threads 1; then
+            cat "$RUNNER_TEMP/wrangler-dev.log"
+            exit 1
+          fi
 
   msrv:
     name: MSRV (rust-version 1.89)
