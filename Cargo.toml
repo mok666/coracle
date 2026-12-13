@@ -45,3 +45,9 @@ futures-util = "0.3"
 bytes = "1"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+
+# Optimize dependencies (wasmtime/cranelift, SQLite) even in dev/test builds so the
+# Standalone E2E, Red Team and MBT suites can restart the Parent Supervisor (which
+# recompiles coracle_wasm.wasm) many times per run. Workspace crates stay unoptimized.
+[profile.dev.package."*"]
+opt-level = 2

@@ -47,7 +47,7 @@ jobs:
           echo "All commits carry valid DCO Signed-off-by trailers."
 
   rust-gates:
-    name: Rust Gates (fmt, clippy, wasm32, BDD, proptest, stateright, Standalone E2E)
+    name: Rust Gates (fmt, clippy, wasm32, BDD, proptest, stateright, Standalone E2E, Red Team, MBT)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -93,8 +93,17 @@ jobs:
       - name: Run Clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run full workspace test suite (Unit, BDD, proptest, stateright, Standalone Wasmtime E2E)
-        run: cargo test --workspace -- --nocapture
+      - name: Run workspace test suite (Unit, BDD, proptest, stateright, Standalone Wasmtime E2E)
+        run: cargo test --workspace -- --nocapture --skip redteam_ --skip mbt_chaos_
+
+      - name: Red Team security attack suite (authn spoofing, path/body confusion, traversal, NodeRestriction, payload abuse, fuel, CAS storm)
+        run: cargo test -p coracle-local --test redteam_security -- --nocapture
+
+      - name: MBT state-machine destruction / chaos (restart, facet abort, unloaded delete, compaction, Lagged watch)
+        env:
+          CORACLE_MBT_SEEDS: "1,2,3,4,5,6"
+          CORACLE_MBT_STEPS: "150"
+        run: cargo test -p coracle-local --test mbt_chaos -- --nocapture
 
   kani:
     name: Kani Bounded Model Checking (P1, P5, P6)
