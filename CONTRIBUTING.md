@@ -33,7 +33,7 @@ Coracle follows a specification-first, verifiable workflow:
 3. **Preserve architectural boundaries**:
    - All Kubernetes control plane semantics belong in the pure Rust functional core (`coracle-core`) with zero OS/network/cloud I/O.
    - Cloud-specific code (Cloudflare Workers, Durable Objects, Facets) stays in thin adapter shells.
-   - Any new API behavior must preserve dual-adapter parity between Adapter 1 (Cloudflare DO/Facets) and Adapter 2 (Local SQLite).
+   - Any new API behavior must preserve dual-adapter parity between Adapter 1 (Cloudflare DO/Facets) and Adapter 2 (Standalone Isolated Runtime: native Rust Supervisor + `wasmtime` Child Facets + per-facet SQLite).
 4. **Add or update formal checks and tests**:
    - Protocol/state-machine changes must update `spec/tla/CoracleControlPlane.tla` and `stateright` models as applicable.
    - Core logic must pass Kani proofs (panic-freedom, overflow checks, fail-closed authz) and `proptest` properties.
