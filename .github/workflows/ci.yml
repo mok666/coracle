@@ -164,12 +164,18 @@ jobs:
           cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
           cargo build -p coracle-local --bin coracle-local
 
-      - name: Enable the containerd CRI plugin for kubelet
+      - name: Enable the containerd CRI plugin and a minimal CNI for kubelet
         shell: bash
         run: |
           set -euo pipefail
           sudo mkdir -p /etc/containerd
           containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' | sudo tee /etc/containerd/config.toml >/dev/null
+          # kubelet reports Ready only once the runtime network is ready: install a minimal CNI.
+          CNI_VERSION=v1.6.2
+          sudo mkdir -p /opt/cni/bin /etc/cni/net.d
+          curl -fsSL "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/cni-plugins-linux-amd64-${CNI_VERSION}.tgz" \
+            | sudo tar -xz -C /opt/cni/bin
+          sudo install -m 0644 hack/e2e/10-coracle-bridge.conflist /etc/cni/net.d/10-coracle-bridge.conflist
           sudo systemctl restart containerd
           sudo swapoff -a || true
 

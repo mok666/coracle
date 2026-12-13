@@ -104,11 +104,15 @@ TLSに関わる起動オプションは次の表のとおりです。
 | `contentType` | `application/json` | kubeletの既定はprotobufで、coracle-localはJSONの本文だけを受け付ける |
 | `configMapAndSecretChangeDetectionStrategy` | `Get` | `NodeRestriction`(P5)はノードに束縛したPodが参照するSecret・ConfigMapの個別GETだけを許し、Namespace全体のWatchを許さない |
 
-containerdのCRIプラグインを有効にしてから(Docker同梱のcontainerdは既定で無効)、kubeletを起動します。トークンは`system:node:worker-1`に対応付けられ、`NodeRestriction`で自ノード以外の操作を拒否します。
+containerdのCRIプラグインを有効にし(Docker同梱のcontainerdは既定で無効)、CNIを入れてから、kubeletを起動します。kubeletは実行環境のネットワークが準備できるまでNodeを`Ready=False`と報告するので、CNIの無いホストではNodeがReadyになりません。CNIの設定例は`hack/e2e/10-coracle-bridge.conflist`(bridge、host-local、portmap、loopback)です。トークンは`system:node:worker-1`に対応付けられ、`NodeRestriction`で自ノード以外の操作を拒否します。
 
 ```bash
+sudo mkdir -p /opt/cni/bin /etc/cni/net.d
 containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' \
   | sudo tee /etc/containerd/config.toml >/dev/null
+curl -fsSL https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz \
+  | sudo tar -xz -C /opt/cni/bin
+sudo install -m 0644 hack/e2e/10-coracle-bridge.conflist /etc/cni/net.d/
 sudo systemctl restart containerd
 
 sudo kubelet \

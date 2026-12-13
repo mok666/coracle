@@ -68,7 +68,11 @@ for _ in $(seq 1 120); do
   fi
   sleep 1
 done
-[ "$ready" = "True" ] || { echo "ERROR: Node ${NODE} did not become Ready"; exit 1; }
+if [ "$ready" != "True" ]; then
+  echo "ERROR: Node ${NODE} did not become Ready"
+  api "https://${ADDR}/api/v1/nodes/${NODE}" | jq '.status.conditions' || true
+  exit 1
+fi
 echo "Node ${NODE} is Ready"
 
 lease_url="https://${ADDR}/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/${NODE}"
