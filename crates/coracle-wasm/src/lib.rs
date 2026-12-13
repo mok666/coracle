@@ -1,27 +1,241 @@
-#![forbid(unsafe_code)]
+#![allow(unsafe_code)]
 //! Vendor-neutral `wasm32` guest artifact executing `coracle-core` identically across
 //! Adapter 1 (Cloudflare Workers / `workerd` `ctx.facets`) and
 //! Adapter 2 (Standalone Isolated Runtime / `wasmtime` Child Facets).
 //!
-//! Zero cloud SDK dependencies, zero OS I/O, `#![forbid(unsafe_code)]`.
+//! Zero cloud SDK dependencies, zero WASI imports, zero OS I/O, and zero `unsafe {}`
+//! blocks (`#[allow(unsafe_code)]` is strictly for `#[no_mangle]` Wasm export symbols).
 
 use coracle_core::{
-    AdapterProfile, ControlPlane, InMemoryStateStore, InMemoryWatchBus, ManualClock,
-    SimulatedFacetSupervisor,
+    check_cas, validate_meta, AdapterProfile, Authorizer, ControlPlane, FieldSelector,
+    InMemoryStateStore, InMemoryWatchBus, LabelSelector, ManualClock, SimulatedFacetSupervisor,
 };
 use coracle_ports::{
-    ApiError, CallerIdentity, DiscoveryDocument, KubeObject, ObjectList, ResourceKey, ResourceKind,
-    ResourceVersion, WatchBatch, WatchOptions,
+    ApiError, AuthzRequest, CallerIdentity, DiscoveryDocument, KubeObject, ObjectList, Pod,
+    ResourceKey, ResourceKind, ResourceVersion, RoleBinding, WatchBatch, WatchOptions,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 /// Stable ABI version exposed to both `workerd` and `wasmtime` hosts.
 pub const CORACLE_WASM_ABI_VERSION: u32 = 1;
 
-/// Returns the guest ABI version without unsafe code.
+/// Returns the guest ABI version.
 #[must_use]
 pub const fn abi_version() -> u32 {
     CORACLE_WASM_ABI_VERSION
+}
+
+/// Request envelope evaluated inside an isolated `wasm32` Child Facet sandbox
+/// (shared identically between Cloudflare `ctx.facets` and Standalone `wasmtime`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FacetEvalRequest {
+    /// Validates `ObjectMeta` and optional CAS `expected_rv == current_rv` inside the Wasm sandbox.
+    ValidateAndCheckCas {
+        object: KubeObject,
+        expected_rv: Option<ResourceVersion>,
+        current_rv: Option<ResourceVersion>,
+    },
+    /// Filters a list of objects using `coracle-core` panic-free FieldSelector and LabelSelector.
+    FilterObjects {
+        objects: Vec<KubeObject>,
+        field_selector: Option<String>,
+        label_selector: Option<String>,
+    },
+    /// Evaluates fail-closed `NodeRestriction`/RBAC authorization inside the Wasm sandbox.
+    Authorize {
+        request: AuthzRequest,
+        pods_on_node: Vec<Pod>,
+        bindings: Vec<RoleBinding>,
+    },
+    /// Returns volatile per-instance evaluation counter (proves linear memory reset on `abort()`).
+    Stats,
+}
+
+/// Response envelope returned from the isolated `wasm32` Child Facet sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FacetEvalResponse {
+    Ok,
+    Filtered { objects: Vec<KubeObject> },
+    Stats { abi_version: u32, eval_count: u64 },
+    Error { status_code: u16, error: ApiError },
+}
+
+/// Evaluates a `FacetEvalRequest` using pure `coracle-core` semantics.
+#[must_use]
+pub fn eval_facet_request(req: FacetEvalRequest, eval_count: u64) -> FacetEvalResponse {
+    match req {
+        FacetEvalRequest::ValidateAndCheckCas {
+            object,
+            expected_rv,
+            current_rv,
+        } => {
+            if let Err(error) = validate_meta(object.kind(), object.meta()) {
+                return FacetEvalResponse::Error {
+                    status_code: error.status_code(),
+                    error,
+                };
+            }
+            if let (Some(exp), Some(cur)) = (expected_rv, current_rv) {
+                if let Err(error) = check_cas(exp, cur) {
+                    return FacetEvalResponse::Error {
+                        status_code: error.status_code(),
+                        error,
+                    };
+                }
+            }
+            FacetEvalResponse::Ok
+        }
+        FacetEvalRequest::FilterObjects {
+            objects,
+            field_selector,
+            label_selector,
+        } => {
+            let field_sel = match field_selector.as_deref() {
+                Some(raw) => match FieldSelector::parse(raw) {
+                    Ok(fs) => Some(fs),
+                    Err(error) => {
+                        return FacetEvalResponse::Error {
+                            status_code: error.status_code(),
+                            error,
+                        };
+                    }
+                },
+                None => None,
+            };
+            let label_sel = match label_selector.as_deref() {
+                Some(raw) => match LabelSelector::parse(raw) {
+                    Ok(ls) => Some(ls),
+                    Err(error) => {
+                        return FacetEvalResponse::Error {
+                            status_code: error.status_code(),
+                            error,
+                        };
+                    }
+                },
+                None => None,
+            };
+            let filtered = objects
+                .into_iter()
+                .filter(|obj| {
+                    field_sel.as_ref().is_none_or(|fs| fs.matches(obj))
+                        && label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
+                })
+                .collect();
+            FacetEvalResponse::Filtered { objects: filtered }
+        }
+        FacetEvalRequest::Authorize {
+            request,
+            pods_on_node,
+            bindings,
+        } => {
+            let authz = Authorizer::new(bindings);
+            match authz.authorize(&request, &pods_on_node) {
+                Ok(()) => FacetEvalResponse::Ok,
+                Err(error) => FacetEvalResponse::Error {
+                    status_code: error.status_code(),
+                    error,
+                },
+            }
+        }
+        FacetEvalRequest::Stats => FacetEvalResponse::Stats {
+            abi_version: CORACLE_WASM_ABI_VERSION,
+            eval_count,
+        },
+    }
+}
+
+struct GuestMailbox {
+    input: Vec<u8>,
+    output: Vec<u8>,
+    eval_count: u64,
+}
+
+impl GuestMailbox {
+    const fn new() -> Self {
+        Self {
+            input: Vec::new(),
+            output: Vec::new(),
+            eval_count: 0,
+        }
+    }
+}
+
+static GUEST_MAILBOX: Mutex<GuestMailbox> = Mutex::new(GuestMailbox::new());
+
+/// Wasm export: returns ABI version.
+#[no_mangle]
+pub extern "C" fn coracle_abi_version() -> u32 {
+    CORACLE_WASM_ABI_VERSION
+}
+
+/// Wasm export: clears request and response staging buffers before a new call.
+#[no_mangle]
+pub extern "C" fn coracle_facet_reset() {
+    if let Ok(mut guard) = GUEST_MAILBOX.lock() {
+        guard.input.clear();
+        guard.output.clear();
+    }
+}
+
+/// Wasm export: appends up to 8 little-endian bytes into the guest request buffer.
+/// Zero raw pointer dereferences — 100% memory-safe inside isolated Wasm linear memory.
+#[no_mangle]
+pub extern "C" fn coracle_facet_push_chunk(chunk: u64, byte_len: u32) {
+    let take = (byte_len as usize).min(8);
+    let bytes = chunk.to_le_bytes();
+    if let Ok(mut guard) = GUEST_MAILBOX.lock() {
+        guard.input.extend_from_slice(&bytes[..take]);
+    }
+}
+
+/// Wasm export: evaluates the staged JSON `FacetEvalRequest` through `coracle-core`,
+/// stages the JSON `FacetEvalResponse`, and returns its byte length.
+#[no_mangle]
+pub extern "C" fn coracle_facet_eval() -> u32 {
+    let Ok(mut guard) = GUEST_MAILBOX.lock() else {
+        return 0;
+    };
+    guard.eval_count = guard.eval_count.saturating_add(1);
+    let count = guard.eval_count;
+
+    let resp = match serde_json::from_slice::<FacetEvalRequest>(&guard.input) {
+        Ok(req) => eval_facet_request(req, count),
+        Err(err) => {
+            let api_err = ApiError::Invalid {
+                reason: format!("invalid facet eval json: {err}"),
+            };
+            FacetEvalResponse::Error {
+                status_code: api_err.status_code(),
+                error: api_err,
+            }
+        }
+    };
+
+    guard.output = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+        br#"{"status":"error","status_code":500,"error":{"Invalid":{"reason":"serialization failed"}}}"#
+            .to_vec()
+    });
+    u32::try_from(guard.output.len()).unwrap_or(0)
+}
+
+/// Wasm export: reads up to 8 little-endian bytes from the staged response buffer at `offset`.
+#[no_mangle]
+pub extern "C" fn coracle_facet_read_chunk(offset: u32) -> u64 {
+    let Ok(guard) = GUEST_MAILBOX.lock() else {
+        return 0;
+    };
+    let start = offset as usize;
+    if start >= guard.output.len() {
+        return 0;
+    }
+    let mut buf = [0u8; 8];
+    let slice = &guard.output[start..];
+    let take = slice.len().min(8);
+    buf[..take].copy_from_slice(&slice[..take]);
+    u64::from_le_bytes(buf)
 }
 
 /// JSON command envelope processed identically by Cloudflare `workerd` and Standalone `wasmtime`.
@@ -214,5 +428,36 @@ mod tests {
             caller: CallerIdentity::Node("edge-1".to_owned()),
         });
         assert!(matches!(ok, GuestResponse::Discovery { .. }));
+    }
+
+    #[test]
+    fn wasm_facet_mailbox_roundtrip_stats() {
+        coracle_facet_reset();
+        let req = br#"{"op":"stats"}"#;
+        for chunk in req.chunks(8) {
+            let mut arr = [0u8; 8];
+            arr[..chunk.len()].copy_from_slice(chunk);
+            let len_u32 = u32::try_from(chunk.len()).unwrap_or(0);
+            coracle_facet_push_chunk(u64::from_le_bytes(arr), len_u32);
+        }
+        let out_len = coracle_facet_eval() as usize;
+        assert!(out_len > 0);
+        let mut out = Vec::with_capacity(out_len);
+        let mut offset = 0usize;
+        while offset < out_len {
+            let off_u32 = u32::try_from(offset).unwrap_or(0);
+            let bytes = coracle_facet_read_chunk(off_u32).to_le_bytes();
+            let take = (out_len - offset).min(8);
+            out.extend_from_slice(&bytes[..take]);
+            offset += take;
+        }
+        let parsed: Result<FacetEvalResponse, _> = serde_json::from_slice(&out);
+        assert!(matches!(
+            parsed,
+            Ok(FacetEvalResponse::Stats {
+                abi_version: CORACLE_WASM_ABI_VERSION,
+                eval_count
+            }) if eval_count >= 1
+        ));
     }
 }

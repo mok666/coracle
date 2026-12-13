@@ -16,5 +16,13 @@ coracle-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+# Only needed for #[no_mangle] Wasm export symbols; zero `unsafe {}` blocks exist in this crate.
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
