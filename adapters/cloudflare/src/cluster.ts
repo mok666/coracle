@@ -29,6 +29,7 @@ import {
   applyEffects,
   backoff,
   deferPendingIntents,
+  markLeasesSwept,
   migrate,
   nextDeadline,
   readSnapshot,
@@ -264,6 +265,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         const op = JSON.parse(first.op) as FacetOp;
         let lastSeq = first.seq;
         try {
+          this.assertReachable(ns);
           if (op.op === "put" || op.op === "delete") {
             const batch: FacetRowOp[] = [];
             while (i < rows.length) {
@@ -347,12 +349,43 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
 
   /** Facet intent replay, Lease expiry -> NotReady, single-bind scheduling. */
   private async tick(): Promise<number> {
-    await this.exec({ op: "tick", now_ms: this.now() });
+    const now = this.now();
+    await this.exec({ op: "tick", now_ms: now });
+    markLeasesSwept(this.sql, now);
     const pending = this.lastEffects?.pending_intents ?? 0;
     if (pending > 0) {
       deferPendingIntents(this.sql, this.now());
     }
     return pending;
+  }
+
+  /**
+   * `ctx.facets.abort()` is a restart, not an outage: the next `get()` starts the facet
+   * again from its preserved SQLite. In `auto` mode the alarm probes every aborted
+   * facet and, once it answers, recovers it in the runtime, which replays the intents
+   * queued for it (P3). (`manual` mode leaves recovery to the test script, as Adapter 2
+   * does, so Scenario 6 stays deterministic.)
+   */
+  private async restartAbortedFacets(): Promise<void> {
+    const down = this.sql
+      .exec<{ ns: string }>("SELECT ns FROM facets WHERE alive = 0 ORDER BY ns")
+      .toArray();
+    for (const { ns } of down) {
+      try {
+        this.assertReachable(ns);
+        await this.facet(ns).ensure();
+      } catch {
+        continue;
+      }
+      await this.exec({ op: "facet_recover", now_ms: this.now(), ns });
+    }
+  }
+
+  /** Test hook: a partitioned facet's RPCs fail (simulated network/RPC failure). */
+  private assertReachable(ns: string): void {
+    if (this.ctx.storage.kv.get<boolean>(`partition:${ns}`)) {
+      throw new Error(`facet ns-${ns} is partitioned`);
+    }
   }
 
   /**
@@ -364,7 +397,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     const now = this.now();
     const candidates: number[] = [];
     if (this.controllers() === "auto") {
-      const t = nextDeadline(this.sql, now);
+      const t = nextDeadline(this.sql);
       if (t !== null) {
         candidates.push(t);
       }
@@ -396,6 +429,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   override async alarm(): Promise<void> {
     await this.runtime();
     if (this.controllers() === "auto") {
+      await this.restartAbortedFacets();
       await this.tick();
     }
     const now = this.now();
@@ -670,8 +704,9 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       if (cur === undefined || !Number.isSafeInteger(ms) || ms < 0) {
         return statusBody(400, "BadRequest", "manual clock is not configured");
       }
+      // Moving the clock does not re-plan the alarm: an alarm armed for a deadline the
+      // clock has now passed stays armed, exactly as a real alarm would have fired then.
       this.ctx.storage.kv.put("manual_clock_ms", cur + ms);
-      await this.rearm();
       return Response.json({ now: cur + ms });
     }
     if (post && head === "tick") {
@@ -707,6 +742,15 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         await this.rearm();
         return Response.json(await this.state());
       }
+      if (post && action === "partition") {
+        const on = url.searchParams.get("on") === "true";
+        if (on) {
+          this.ctx.storage.kv.put(`partition:${ns}`, true);
+        } else {
+          this.ctx.storage.kv.delete(`partition:${ns}`);
+        }
+        return Response.json({ partitioned: on });
+      }
       if (!post && action === "stats") {
         const stats: FacetStats = await this.facet(ns).stats();
         return Response.json(stats);
@@ -727,6 +771,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       pending_intents: one("SELECT COUNT(*) AS n FROM pending_intents"),
       facets: this.sql.exec("SELECT ns, alive, abort_count FROM facets ORDER BY ns").toArray(),
       alarm: await this.ctx.storage.getAlarm(),
+      next_deadline: nextDeadline(this.sql),
       controllers: this.controllers(),
       now: this.now(),
       streams: this.streams.size,

@@ -1,0 +1,180 @@
+// The Parent Supervisor's on-demand alarm() contract, on real workerd Durable Objects,
+// ctx.facets and DO SQLite:
+// (1) an idle cluster never arms an alarm (no empty re-arming),
+// (2) Node Lease heartbeats push the alarm back (dead-man switch) and the alarm turns an
+//     expired Node NotReady, then disarms,
+// (3) pending Parent -> Child Facet intents and undelivered outbox entries are retried
+//     by the alarm with backoff, converge, and the alarm is then cleared.
+
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+
+const ADMIN = "Bearer admin-token-0123456789";
+const NODE1 = "Bearer node1-token-0123456789";
+const START = 1_765_584_000_000;
+const LEASES = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
+
+function cluster(name: string) {
+  return env.CLUSTER.get(env.CLUSTER.idFromName(name));
+}
+
+type Stub = ReturnType<typeof cluster>;
+
+async function call(stub: Stub, method: string, path: string, token: string, body?: unknown) {
+  const resp = await stub.fetch(`https://coracle.test${path}`, {
+    method,
+    headers: { authorization: token, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: resp.status, body: (await resp.json()) as Record<string, unknown> };
+}
+
+async function admin(stub: Stub, path: string, body?: unknown) {
+  const resp = await stub.fetch(`https://coracle.test/_coracle/admin/${path}`, {
+    method: path === "state" ? "GET" : "POST",
+    headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  expect(resp.status).toBe(200);
+  return (await resp.json()) as Record<string, unknown>;
+}
+
+async function alarmAt(stub: Stub): Promise<number | null> {
+  return runInDurableObject(stub, (_, state) => state.storage.getAlarm());
+}
+
+async function bootstrap(stub: Stub) {
+  await admin(stub, "config", { controllers: "auto", clock_ms: START });
+  for (const ns of ["default", "kube-node-lease"]) {
+    const r = await call(stub, "POST", "/api/v1/namespaces", ADMIN, {
+      apiVersion: "v1",
+      kind: "Namespace",
+      metadata: { name: ns },
+    });
+    expect(r.status).toBe(201);
+  }
+}
+
+describe("on-demand alarm()", () => {
+  it("(1) never arms an alarm when nothing is pending", async () => {
+    const stub = cluster("alarm-idle");
+    await bootstrap(stub);
+    const cm = await call(stub, "POST", "/api/v1/namespaces/default/configmaps", ADMIN, {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: "c" },
+      data: { k: "v" },
+    });
+    expect(cm.status).toBe(201);
+    expect(await alarmAt(stub)).toBeNull();
+    expect(await runDurableObjectAlarm(stub)).toBe(false);
+    const state = await admin(stub, "state");
+    expect(state).toMatchObject({ outbox: 0, pending_intents: 0, alarm: null });
+  });
+
+  it("(2) Lease heartbeats push the alarm back; expiry turns the Node NotReady", async () => {
+    const stub = cluster("alarm-lease");
+    await bootstrap(stub);
+    expect(
+      (
+        await call(stub, "POST", "/api/v1/nodes", NODE1, {
+          apiVersion: "v1",
+          kind: "Node",
+          metadata: { name: "node-1" },
+          status: { conditions: [{ type: "Ready", status: "True" }] },
+        })
+      ).status,
+    ).toBe(201);
+    const lease = await call(stub, "POST", LEASES, NODE1, {
+      apiVersion: "coordination.k8s.io/v1",
+      kind: "Lease",
+      metadata: { name: "node-1", namespace: "kube-node-lease" },
+      spec: { holderIdentity: "node-1", leaseDurationSeconds: 40 },
+    });
+    expect(lease.status).toBe(201);
+    expect(await alarmAt(stub)).not.toBeNull();
+    // Deadlines are in the runtime clock: renewTime + leaseDuration (+1 ms).
+    expect(await admin(stub, "state")).toMatchObject({ next_deadline: START + 40_001 });
+
+    // Heartbeat at +30s: the dead-man deadline moves 30s later.
+    await admin(stub, "clock/advance?ms=30000");
+    const renewed = await call(stub, "PUT", `${LEASES}/node-1`, NODE1, lease.body);
+    expect(renewed.status).toBe(200);
+    expect(await alarmAt(stub)).not.toBeNull();
+    expect(await admin(stub, "state")).toMatchObject({ next_deadline: START + 70_001 });
+
+    // The kubelet goes silent: only now does the alarm fire and mark the Node NotReady.
+    await admin(stub, "clock/advance?ms=41000");
+    expect(await alarmAt(stub)).not.toBeNull();
+    // A request landing after the expiry but before the alarm must not disarm it: it
+    // re-plans the alarm for "now", which workerd may already have run by the time we
+    // force it, so only the outcome is checked.
+    expect((await call(stub, "GET", "/api/v1/nodes/node-1", ADMIN)).status).toBe(200);
+    await runDurableObjectAlarm(stub);
+    const node = await call(stub, "GET", "/api/v1/nodes/node-1", ADMIN);
+    const conditions = (node.body.status as { conditions: { status: string }[] }).conditions;
+    expect(conditions[0]?.status).toBe("False");
+    // Nothing is left to watch: the alarm is not re-armed.
+    expect(await alarmAt(stub)).toBeNull();
+  });
+
+  it("(3a) a pending intent for an aborted facet is retried by the alarm until it converges", async () => {
+    const stub = cluster("alarm-intent");
+    await bootstrap(stub);
+    const pod = await call(stub, "POST", "/api/v1/namespaces/default/pods", ADMIN, {
+      apiVersion: "v1",
+      kind: "Pod",
+      metadata: { name: "p" },
+      spec: { containers: [{ name: "c", image: "nginx" }] },
+    });
+    expect(pod.status).toBe(201);
+    await admin(stub, "facets/default/abort");
+    const del = await call(stub, "DELETE", "/api/v1/namespaces/default/pods/p", ADMIN);
+    expect(del.status).toBe(202);
+    expect(await admin(stub, "state")).toMatchObject({ pending_intents: 1 });
+    expect(await alarmAt(stub)).not.toBeNull();
+
+    // The alarm restarts the aborted facet (its SQLite was kept) and replays the intent.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await call(stub, "GET", "/api/v1/namespaces/default/pods/p", ADMIN)).status).toBe(404);
+    expect(await admin(stub, "state")).toMatchObject({ pending_intents: 0, outbox: 0 });
+    expect(await alarmAt(stub)).toBeNull();
+  });
+
+  it("(3b) undelivered facet writes are retried with backoff, then the alarm is cleared", async () => {
+    const stub = cluster("alarm-outbox");
+    await bootstrap(stub);
+    await admin(stub, "facets/default/partition?on=true");
+    const cm = await call(stub, "POST", "/api/v1/namespaces/default/configmaps", ADMIN, {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: "c" },
+      data: { k: "v" },
+    });
+    // The write is durable in the Parent (outbox) and served from it immediately.
+    expect(cm.status).toBe(201);
+    expect((await call(stub, "GET", "/api/v1/namespaces/default/configmaps/c", ADMIN)).status).toBe(
+      200,
+    );
+    expect(await admin(stub, "state")).toMatchObject({ outbox: 1 });
+    const firstRetry = await alarmAt(stub);
+    expect(firstRetry).not.toBeNull();
+
+    // Still partitioned: the retry fails and backs off further.
+    await admin(stub, "clock/advance?ms=60000");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await admin(stub, "state")).toMatchObject({ outbox: 1 });
+    expect(await alarmAt(stub)).not.toBeNull();
+
+    // Healed: the next alarm delivers the write to the facet's own SQLite and disarms.
+    await admin(stub, "facets/default/partition?on=false");
+    await admin(stub, "clock/advance?ms=60000");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await admin(stub, "state")).toMatchObject({ outbox: 0 });
+    const rows = await stub.fetch("https://coracle.test/_coracle/admin/facets/default/rows", {
+      headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
+    });
+    expect(((await rows.json()) as string[]).some((r) => r.includes('"c"'))).toBe(true);
+    expect(await alarmAt(stub)).toBeNull();
+  });
+});
