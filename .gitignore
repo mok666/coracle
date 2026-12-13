@@ -42,7 +42,15 @@ MC.cfg
 *.crt
 *.p12
 *.kubeconfig
-/kubeconfig*
+# 従来のプレフィックス形式(どの階層でも): kubeconfig, kubeconfig-dev, kubeconfig.yaml など
+**/kubeconfig
+**/kubeconfig-*
+**/kubeconfig.*
+!**/kubeconfig.rs
+# 静的トークンファイル(手順書の tokens.csv など)
+tokens.csv
+*tokens*.csv
+token-auth*.csv
 
 # OS and editor artifacts
 .DS_Store

@@ -5,6 +5,8 @@ updated: 2026-12-13
 sources:
   - docs/plans/0001-coracle-mvp-control-plane.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
+  - docs/adr/0002-formal-verification-stack.md
+  - hack/e2e/kubelet-e2e.sh
 ---
 
 # Standalone隔離ランタイム 実kubelet接続 手順書
@@ -15,14 +17,14 @@ Adapter 2(`coracle-local`)をLinuxまたはWSL2上で起動し、`coracle_wasm.w
 
 ## 結論(実行の全体像)
 
-`coracle-local`は、親Supervisor(`cluster.sqlite`)とNamespace別`wasmtime`隔離子Facet(`facets/ns-<name>.sqlite`)を単一コマンドで起動します。本手順書ではビルド、トークンファイルと`kubeconfig`の生成、実kubelet接続を順に示します。組み込みの固定資格(`admin`、`node:<任意名>`)はありません。トークンファイルに登録したBearerトークンだけが認証を通り、未登録・空・改ざんされたトークンは`401`で拒否されます。
+`coracle-local`は、親Supervisor(`cluster.sqlite`)とNamespace別`wasmtime`隔離子Facet(`facets/ns-<name>.sqlite`)を単一コマンドで起動します。本手順書ではビルド、トークンファイルの作成、TLSでの起動、`kubeconfig`の生成、実kubelet接続を順に示します。組み込みの固定資格(`admin`、`node:<任意名>`)はありません。トークンファイルに登録したBearerトークンだけが認証を通り、未登録・空・改ざんされたトークンは`401`で拒否されます。
 
 ```mermaid
 flowchart LR
     B["1. coracle_wasm.wasm をビルド"] --> T["2. トークンファイルを作る"]
-    T --> K["3. kubeconfig を生成"]
-    K --> S["4. coracle-local を起動"]
-    S --> L["5. 実 kubelet / kubectl を接続"]
+    T --> S["3. coracle-local を起動(自己署名 TLS)"]
+    S --> K["4. kubeconfig を生成(CA 埋め込み、トークンは標準入力)"]
+    K --> L["5. 実 kubelet / kubectl を接続"]
 ```
 
 ## 前提条件とデータ配置
@@ -34,6 +36,8 @@ flowchart LR
 | `target/wasm32-unknown-unknown/release/coracle_wasm.wasm` | 子Facet実行バイナリ(ホストインポート0件) | Adapter 1(`workerd`)と共通のWasm成果物 |
 | `<data-dir>/cluster.sqlite` | 親Supervisor用SQLite(WAL) | `Nodes`、`Leases`、`Namespaces`、グローバルRV |
 | `<data-dir>/facets/ns-<name>.sqlite` | 子Facet用SQLite(WAL) | Namespace単位の`Pods`、`Secrets`、`ConfigMaps`等 |
+| `<data-dir>/tls/ca.crt`、`server.crt`、`server.key` | 自己署名TLSの証明書と鍵(0600) | 初回起動時に作成。CAの秘密鍵は保存しない |
+| `<data-dir>/.coracle.lock` | データディレクトリの排他ロック | 同じディレクトリでの二重起動を拒否 |
 | `tokens.csv` | Kubernetes静的トークンファイル形式(`token,user,uid,"groups"`) | 起動時に読み込み、定数時間で照合 |
 
 トークンファイルの利用者名と所属グループは次の表のとおり識別子へ対応付けられます。トークンは16〜4096バイトで、空白と制御文字を含められません。
@@ -49,15 +53,16 @@ flowchart LR
 
 ## 起動とkubeconfig生成の手順
 
-初めに`coracle-wasm`を`wasm32-unknown-unknown`のリリースビルドで生成し、続けて`coracle-local`からノード用と管理者用の`kubeconfig`を書き出します。
+既定の待ち受けはTLSです。証明書を指定しなければ、初回起動時に`<data-dir>/tls/`へ自己署名のCA証明書(`ca.crt`)とサーバー証明書・鍵(`server.crt`、`server.key`、いずれも0600)を作ります。CAの秘密鍵は保存しないので、作り直すときは`tls/`を消して再起動します。kubeconfigの生成はこの`ca.crt`を`certificate-authority-data`へ埋め込むため、サーバーを一度起動してから行います。client-goは`http://`の接続先にBearerトークンを送らないので、実kubeletは必ずHTTPSでつなぎます。
 
 ```bash
-# 1. 共通 wasm32 バイナリをビルドする
+# 1. 共通 wasm32 バイナリと coracle-local をビルドする
 cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
+cargo build -p coracle-local --bin coracle-local
+BIN=target/debug/coracle-local
 
 # 2. 推測できない乱数トークンでトークンファイルを作る
 #    umask 077 を先に設定し、ファイルが作られた瞬間から所有者だけが読める(0600)ようにする。
-#    chmod を後から実行する方式では、作成から chmod までの間に他の利用者が読める窓が残る。
 umask 077
 NODE_TOKEN=$(openssl rand -hex 32)
 ADMIN_TOKEN=$(openssl rand -hex 32)
@@ -66,41 +71,62 @@ ${ADMIN_TOKEN},admin,1,"system:masters"
 ${NODE_TOKEN},system:node:worker-1,2,"system:nodes"
 CSV
 
-# 3. 実 kubelet 用と管理者用の kubeconfig を生成する(トークンを含むので同じく umask 077 の下で作る)
-cargo run -p coracle-local -- --bind 127.0.0.1:6443 \
-  --print-kubeconfig "${NODE_TOKEN}" > kubelet.kubeconfig
-cargo run -p coracle-local -- --bind 127.0.0.1:6443 \
-  --print-kubeconfig "${ADMIN_TOKEN}" > admin.kubeconfig
-ls -l tokens.csv kubelet.kubeconfig admin.kubeconfig   # すべて -rw------- であることを確かめる
+# 3. Standalone 隔離ランタイムを起動する(自己署名 TLS、実時間の時計と定期コントローラ付き)
+"$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data --token-auth-file ./tokens.csv &
 
-# 4. Standalone 隔離ランタイムを起動する(実時間の時計と定期コントローラ付き)
-cargo run -p coracle-local -- \
-  --bind 127.0.0.1:6443 \
-  --data-dir ./coracle-data \
-  --token-auth-file ./tokens.csv
+# 4. kubeconfig を生成する。トークンはコマンドの引数に出さず、標準入力(-)か 0600 のファイルで渡す。
+printf '%s\n' "$NODE_TOKEN"  | "$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data \
+  --print-kubeconfig --token-file - > kubelet.kubeconfig
+printf '%s\n' "$ADMIN_TOKEN" | "$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data \
+  --print-kubeconfig --token-file - > admin.kubeconfig
+ls -l tokens.csv kubelet.kubeconfig admin.kubeconfig   # すべて -rw------- であることを確かめる
 ```
 
-起動後はスケジューラ、Lease失効判定、親から子Facetへのintent再送が`--controller-interval-ms`(既定1000)ごとに動きます。
+`printf`はシェルの組み込みなので、トークンはプロセスの引数一覧に現れません。kubeconfigとトークンファイルは`.gitignore`の対象(`*.kubeconfig`、`kubeconfig-*`、`tokens.csv`など)ですが、リポジトリの外に置くことを勧めます。起動後はスケジューラ、Lease失効判定、親から子Facetへのintent再送が`--controller-interval-ms`(既定1000、0は拒否)ごとに動きます。
+
+TLSに関わる起動オプションは次の表のとおりです。
+
+| オプション | 用途 |
+|---|---|
+| `--tls-cert FILE --tls-key FILE [--tls-ca-file FILE]` | 既存の証明書と鍵を使う(2つは組で指定する) |
+| `--tls-san NAME` | 自己署名証明書へ追加するSAN(DNS名またはIP、複数可) |
+| `--server URL` | kubeconfigへ書く接続先(既定は`https://<bind>`) |
+| `--insecure-plaintext` | 平文HTTP。loopbackの`--bind`に限り起動でき、実kubeletのトークン認証は通らない(試験用) |
+
+トークンを入れ替えるときは、`tokens.csv`の行を書き換えてサーバーを再起動し、古いトークンを含むkubeconfigを消します。トークンファイルは起動時にだけ読み込むため、再起動するまで古いトークンが有効です。
 
 ## 実kubelet接続コマンド(Linux / WSL2)
 
-`kubelet`バイナリが導入されたLinuxまたはWSL2環境では、生成した`kubelet.kubeconfig`を指定してOutbound接続を開始します。トークンは`system:node:worker-1`に対応付けられ、`NodeRestriction`(不変条件P5)で自ノード以外の操作を拒否します。
+確認したkubeletの版は**v1.34.0**で、CIの`kubelet-e2e`ジョブが同じ手順をPRごとに実行します(`hack/e2e/kubelet-e2e.sh`)。kubeletの設定は`hack/e2e/kubelet-config.yaml`を使います。この設定には次の2点が必須です。
+
+| 設定 | 値 | 理由 |
+|---|---|---|
+| `contentType` | `application/json` | kubeletの既定はprotobufで、coracle-localはJSONの本文だけを受け付ける |
+| `configMapAndSecretChangeDetectionStrategy` | `Get` | `NodeRestriction`(P5)はノードに束縛したPodが参照するSecret・ConfigMapの個別GETだけを許し、Namespace全体のWatchを許さない |
+
+containerdのCRIプラグインを有効にしてから(Docker同梱のcontainerdは既定で無効)、kubeletを起動します。トークンは`system:node:worker-1`に対応付けられ、`NodeRestriction`で自ノード以外の操作を拒否します。
 
 ```bash
+containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' \
+  | sudo tee /etc/containerd/config.toml >/dev/null
+sudo systemctl restart containerd
+
 sudo kubelet \
   --kubeconfig=./kubelet.kubeconfig \
+  --config=./hack/e2e/kubelet-config.yaml \
   --hostname-override=worker-1 \
-  --register-node=true \
-  --node-status-update-frequency=10s \
-  --fail-swap-on=false
+  --register-node=true
 ```
 
 | 確認項目 | 確認コマンド | 期待結果 |
 |---|---|---|
-| ヘルスチェック | `curl -s http://127.0.0.1:6443/healthz` | `ok`が返る |
-| Node登録確認 | `curl -H "Authorization: Bearer ${ADMIN_TOKEN}" http://127.0.0.1:6443/api/v1/nodes` | `NodeList`に`worker-1`が含まれる |
-| 固定資格の拒否 | `curl -H "Authorization: Bearer admin" http://127.0.0.1:6443/api/v1/nodes` | `401`(`Status`、`reason: Unauthorized`) |
-| 子Facet SQLite分離確認 | `ls ./coracle-data/facets/` | Namespaceごとの`ns-*.sqlite`が作成される |
+| ヘルスチェック | `curl -s --cacert coracle-data/tls/ca.crt https://127.0.0.1:6443/healthz` | `ok`が返る |
+| Node登録とReady | `curl --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer ${ADMIN_TOKEN}" https://127.0.0.1:6443/api/v1/nodes/worker-1` | `Ready`条件が`True` |
+| Leaseの更新 | 同じ方法で`/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker-1`を2回取る | `spec.renewTime`が約10秒ごとに進む |
+| 固定資格の拒否 | `curl --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer admin" https://127.0.0.1:6443/api/v1/nodes` | `401`(`Status`、`reason: Unauthorized`) |
+| 子Facet SQLite分離 | 管理者で`POST /api/v1/namespaces`(`metadata.name: e2e`)の後に`ls ./coracle-data/facets/` | `ns-e2e.sqlite`が作られる |
+
+Node登録とLease更新は親ストアの操作なので、それだけでは子Facetは作られません。空の`coracle-data`から始めたときは、先にNamespaceを作ってからSQLiteファイルを確かめます。
 
 ## 参考文献
 

@@ -17,8 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [lints.rust]
-# Only needed for #[no_mangle] Wasm export symbols; zero `unsafe {}` blocks exist in this crate.
-unsafe_code = "allow"
+# `deny` (not `forbid`) so that each `#[no_mangle]` Wasm export can opt out individually
+# with `#[allow(unsafe_code)]`; any other unsafe code in this crate fails the build.
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [lints.clippy]

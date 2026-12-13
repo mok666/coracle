@@ -29,7 +29,9 @@ jobs:
           set -euo pipefail
           ZERO_SHA="0000000000000000000000000000000000000000"
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            REVS=("origin/${{ github.base_ref }}..HEAD")
+            # PR: 投稿ブランチの先端 (head.sha) を基準にする。GitHub が一時的に作る
+            # 検査用マージ (HEAD) は範囲に入らないので、投稿者自身のマージコミットも検査できる。
+            REVS=("origin/${{ github.base_ref }}..${{ github.event.pull_request.head.sha }}")
           else
             # push: 検査範囲は push 前の先端 (before) から push 後の先端 (sha) まで。
             # 複数コミットをまとめて push しても途中のコミットを取りこぼさない。
@@ -48,10 +50,23 @@ jobs:
             fi
           fi
           echo "Checking DCO across revisions: ${REVS[*]}"
+          # 独立した代入にする: for の中のコマンド置換の失敗は set -e で止まらないため。
+          # マージコミットも DCO の対象 (AGENTS.md「DCO Required on Every Commit」)。
+          if ! SHAS=$(git rev-list "${REVS[@]}"); then
+            echo "ERROR: git rev-list failed for ${REVS[*]}"
+            exit 1
+          fi
+          if [ -z "$SHAS" ]; then
+            echo "No commits in range."
+          fi
           missing=0
-          for sha in $(git rev-list --no-merges "${REVS[@]}"); do
-            msg=$(git log -1 --format=%B "$sha")
-            if ! grep -Eq '^Signed-off-by: .+ <.+@.+>$' <<< "$msg"; then
+          for sha in $SHAS; do
+            # 本文中の例ではなく、git が解析したトレーラーだけを見る。
+            if ! trailers=$(git log -1 --format=%B "$sha" | git interpret-trailers --parse); then
+              echo "ERROR: cannot parse trailers of $sha"
+              exit 1
+            fi
+            if ! grep -Eq '^Signed-off-by: .+ <[^<>@ ]+@[^<>@ ]+>$' <<< "$trailers"; then
               echo "ERROR: commit $sha is missing a valid Signed-off-by trailer"
               missing=1
             fi
@@ -119,6 +134,65 @@ jobs:
           CORACLE_MBT_SEEDS: "1,2,3,4,5,6"
           CORACLE_MBT_STEPS: "150"
         run: cargo test -p coracle-local --test mbt_chaos -- --nocapture
+
+  kubelet-e2e:
+    name: Real kubelet E2E (Standalone Wasmtime, ADR 0002 layer 5)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kubelet-e2e-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build coracle-wasm and coracle-local
+        run: |
+          cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
+          cargo build -p coracle-local --bin coracle-local
+
+      - name: Enable the containerd CRI plugin for kubelet
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /etc/containerd
+          containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' | sudo tee /etc/containerd/config.toml >/dev/null
+          sudo systemctl restart containerd
+          sudo swapoff -a || true
+
+      - name: Run real kubelet against coracle-local (register, Ready, Lease renew, facet SQLite)
+        run: bash hack/e2e/kubelet-e2e.sh
+
+  msrv:
+    name: MSRV (rust-version 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@1.89
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Check workspace at MSRV (native, all targets)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Check functional core at MSRV (wasm32)
+        run: cargo check --locked --target wasm32-unknown-unknown -p coracle-ports -p coracle-core -p coracle-wasm
 
   kani:
     name: Kani Bounded Model Checking (P1, P5, P6)

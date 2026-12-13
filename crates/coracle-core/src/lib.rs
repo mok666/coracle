@@ -13,7 +13,7 @@ pub mod watch;
 mod kani_proofs;
 
 pub use authz::Authorizer;
-pub use control_plane::{ControlPlane, DeleteOutcome};
+pub use control_plane::{ControlPlane, DeleteOutcome, DeletePreconditions};
 pub use lease::{compute_lease_expiry, is_lease_valid};
 pub use memory::{
     AdapterProfile, InMemoryStateStore, InMemoryWatchBus, ManualClock, SimulatedFacetSupervisor,

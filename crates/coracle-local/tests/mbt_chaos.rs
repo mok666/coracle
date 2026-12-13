@@ -46,6 +46,10 @@ const NAMESPACES: [&str; 2] = ["alpha", "beta"];
 const CM_NAMES: [&str; 5] = ["c0", "c1", "c2", "c3", "c4"];
 const POD_NAMES: [&str; 4] = ["p0", "p1", "p2", "p3"];
 const FIN: &str = "coracle.io/guard";
+const NS_FIN: &str = "coracle.io/ns-guard";
+/// Runs at least this long exercise every chaos class; shorter replays
+/// (`CORACLE_MBT_STEPS`) only check the operations they ran and the final state.
+const FULL_COVERAGE_STEPS: usize = 120;
 const BURST: usize = 40;
 
 /// xorshift64* — tiny deterministic PRNG (no external dependency).
@@ -270,6 +274,8 @@ struct Harness {
     cm_deletes: usize,
     ns_cascades: usize,
     crash_windows: usize,
+    precondition_deletes: usize,
+    ns_finalizer_holds: usize,
     /// RVs of the last burst and the observer relist count when it started.
     pending_burst: Option<(Vec<u64>, usize)>,
     lag_verified: usize,
@@ -726,6 +732,52 @@ impl Harness {
         }
     }
 
+    /// DeleteOptions preconditions: a stale uid / resourceVersion is a 409 that leaves the
+    /// object untouched; matching preconditions delete it.
+    async fn op_delete_cm_with_preconditions(&mut self) {
+        let ns = "beta";
+        let name = (*self.rng.pick(&CM_NAMES)).to_owned();
+        let key = (ns.to_owned(), name.clone());
+        let Some(m) = self.model.cms.get(&key).cloned() else {
+            return;
+        };
+        let item = format!("{}/{name}", self.url(ns, "configmaps"));
+        let current = self
+            .expect_status(
+                get(&self.http, &item, ADMIN).await,
+                200,
+                "get for precondition",
+            )
+            .await;
+        let stale = if self.rng.chance(50) {
+            json!({"uid": "uid-0"})
+        } else {
+            json!({"resourceVersion": (m.rv - 1).to_string()})
+        };
+        let resp = auth(self.http.delete(&item), ADMIN)
+            .json(&json!({"kind": "DeleteOptions", "preconditions": stale}))
+            .send()
+            .await
+            .unwrap();
+        self.expect_status(resp, 409, "stale precondition delete")
+            .await;
+        if self.rng.chance(50) {
+            let resp = auth(self.http.delete(&item), ADMIN)
+                .json(&json!({"kind": "DeleteOptions", "preconditions": {
+                    "uid": current["metadata"]["uid"],
+                    "resourceVersion": current["metadata"]["resourceVersion"]}}))
+                .send()
+                .await
+                .unwrap();
+            let body = self
+                .expect_status(resp, 200, "matching precondition delete")
+                .await;
+            self.see_rv(rv_of(&body));
+            self.model.cms.remove(&key);
+        }
+        self.precondition_deletes += 1;
+    }
+
     /// Fuel exhaustion at an arbitrary point of a guest request (possibly while the
     /// guest mailbox lock is held). The model is unaffected: the facet must keep serving.
     fn op_trap(&mut self) {
@@ -797,14 +849,39 @@ impl Harness {
     async fn op_namespace_cascade(&mut self) {
         let ns = "gamma";
         let ns_url = format!("{}/api/v1/namespaces", self.base);
+        // Half of the cascades also put a Finalizer on the Namespace itself.
+        let ns_held = self.rng.chance(50);
+        let mut ns_body = ns_obj(ns);
+        if ns_held {
+            ns_body["metadata"]["finalizers"] = json!([NS_FIN]);
+        }
         let body = self
             .expect_status(
-                post(&self.http, &ns_url, ADMIN, &ns_obj(ns)).await,
+                post(&self.http, &ns_url, ADMIN, &ns_body).await,
                 201,
                 "create gamma",
             )
             .await;
         self.see_rv(rv_of(&body));
+        // A ConfigMap held by its own Finalizer: the cascade may only mark it.
+        let mut held = cm_obj(ns, "h", &[("v", "h")], &[]);
+        held["metadata"]["finalizers"] = json!([FIN]);
+        let body = self
+            .expect_status(
+                post(&self.http, &self.url(ns, "configmaps"), ADMIN, &held).await,
+                201,
+                "gamma held cm",
+            )
+            .await;
+        let rv = rv_of(&body);
+        self.see_rv(rv);
+        self.model.cms.insert(
+            (ns.to_owned(), "h".to_owned()),
+            CmModel {
+                rv,
+                value: "h".to_owned(),
+            },
+        );
         let body = self
             .expect_status(
                 post(
@@ -856,6 +933,30 @@ impl Harness {
             .await;
         assert_eq!(term["status"]["phase"], "Terminating", "{}", self.ctx());
         self.model.cms.remove(&(ns.to_owned(), "g".to_owned()));
+        // The held ConfigMap survives the cascade, terminating (P3: no hold bypassed).
+        let h = self
+            .expect_status(
+                get(
+                    &self.http,
+                    &format!("{}/h", self.url(ns, "configmaps")),
+                    ADMIN,
+                )
+                .await,
+                200,
+                "held cm survives cascade",
+            )
+            .await;
+        assert!(
+            h["metadata"]["deletionTimestamp"].is_string(),
+            "{}",
+            self.ctx()
+        );
+        self.see_rv(rv_of(&h));
+        self.model
+            .cms
+            .get_mut(&(ns.to_owned(), "h".to_owned()))
+            .unwrap()
+            .rv = rv_of(&h);
         self.expect_status(
             post(
                 &self.http,
@@ -896,6 +997,61 @@ impl Harness {
         self.see_rv(rv_of(&body));
         let _ = self.cp().reconcile_facets();
         self.model.reconcile();
+        // Still held by the ConfigMap's Finalizer.
+        let still = self
+            .expect_status(
+                get(&self.http, &format!("{ns_url}/{ns}"), ADMIN).await,
+                200,
+                "gamma held by cm",
+            )
+            .await;
+        assert_eq!(still["status"]["phase"], "Terminating", "{}", self.ctx());
+        let body = self
+            .expect_status(
+                patch(
+                    &self.http,
+                    &format!("{}/h", self.url(ns, "configmaps")),
+                    ADMIN,
+                    MERGE,
+                    &json!({"metadata": {"finalizers": null}}),
+                )
+                .await,
+                200,
+                "release gamma cm",
+            )
+            .await;
+        self.see_rv(rv_of(&body));
+        self.model.cms.remove(&(ns.to_owned(), "h".to_owned()));
+        let _ = self.cp().reconcile_facets();
+        if ns_held {
+            // Contents are gone, but the Namespace's own Finalizer still holds the name.
+            let still = self
+                .expect_status(
+                    get(&self.http, &format!("{ns_url}/{ns}"), ADMIN).await,
+                    200,
+                    "gamma held by its own finalizer",
+                )
+                .await;
+            assert_eq!(still["status"]["phase"], "Terminating", "{}", self.ctx());
+            let body = self
+                .expect_status(
+                    patch(
+                        &self.http,
+                        &format!("{ns_url}/{ns}"),
+                        ADMIN,
+                        MERGE,
+                        &json!({"metadata": {"finalizers": null}}),
+                    )
+                    .await,
+                    200,
+                    "release gamma namespace",
+                )
+                .await;
+            assert_eq!(body["status"]["phase"], "Terminating", "{}", self.ctx());
+            self.see_rv(rv_of(&body));
+            let _ = self.cp().reconcile_facets();
+            self.ns_finalizer_holds += 1;
+        }
         self.expect_status(
             get(&self.http, &format!("{ns_url}/{ns}"), ADMIN).await,
             404,
@@ -1026,8 +1182,15 @@ impl Harness {
         self.expect_status(resp, 403, "node reading configmap")
             .await;
 
-        // P2: reflector cache converges to the model.
-        if self.observer.drain(&self.http, &self.base).await {
+        // P2: reflector cache converges to the model. While every facet is alive the
+        // reflector *must* (re)connect: a failed Watch start is a failure, not a skip.
+        let synced = self.observer.drain(&self.http, &self.base).await;
+        assert!(
+            synced || !self.model.alpha_alive,
+            "{} reflector could not resync although every facet is alive",
+            self.ctx()
+        );
+        if synced {
             let cache: BTreeMap<(String, String), (u64, String)> = self
                 .observer
                 .cache
@@ -1108,11 +1271,13 @@ async fn run_seed(seed: u64, steps: usize) {
         cm_deletes: 0,
         ns_cascades: 0,
         crash_windows: 0,
+        precondition_deletes: 0,
+        ns_finalizer_holds: 0,
         pending_burst: None,
         lag_verified: 0,
     };
     // Force every chaos class at least once, then random.
-    let forced = [9usize, 10, 11, 12, 14, 15, 16, 17, 8];
+    let forced = [9usize, 10, 11, 12, 14, 15, 16, 17, 13, 8];
     for step in 0..steps {
         h.step = step;
         let op = if step % 20 == 19 {
@@ -1133,6 +1298,7 @@ async fn run_seed(seed: u64, steps: usize) {
             10 => h.op_lag_burst().await,
             11 => h.op_unloaded_facet_delete(),
             12 => h.op_restart().await,
+            13 => h.op_delete_cm_with_preconditions().await,
             14 => h.op_delete_cm().await,
             15 => h.op_trap(),
             16 => h.op_crash_after_finalizer_write().await,
@@ -1196,9 +1362,15 @@ async fn run_seed(seed: u64, steps: usize) {
         .values()
         .all(|p| !p.pending_delete && !(p.deleting && !p.has_finalizer)));
     eprintln!(
-        "MBT seed {seed}: {steps} steps OK — restarts={} aborts={} lag_bursts={} lag_verified={} gone_checks={} unloaded_deletes={} traps={} cm_deletes={} ns_cascades={} crash_windows={} relists={} frames={}",
-        h.restarts, h.aborts, h.lag_bursts, h.lag_verified, h.gone_checks, h.unloaded_deletes, h.traps, h.cm_deletes, h.ns_cascades, h.crash_windows, h.observer.relists, h.observer.frames
+        "MBT seed {seed}: {steps} steps OK — restarts={} aborts={} lag_bursts={} lag_verified={} gone_checks={} unloaded_deletes={} traps={} cm_deletes={} ns_cascades={} ns_finalizer_holds={} crash_windows={} precondition_deletes={} relists={} frames={}",
+        h.restarts, h.aborts, h.lag_bursts, h.lag_verified, h.gone_checks, h.unloaded_deletes, h.traps, h.cm_deletes, h.ns_cascades, h.ns_finalizer_holds, h.crash_windows, h.precondition_deletes, h.observer.relists, h.observer.frames
     );
+    if steps < FULL_COVERAGE_STEPS {
+        // Short replay of a failing seed: the per-step invariants and the final
+        // convergence above are the verdict; chaos-class coverage needs a full run.
+        h.srv.take().unwrap().shutdown().await;
+        return;
+    }
     assert!(h.restarts >= 1 && h.lag_bursts >= 1 && h.unloaded_deletes >= 1 && h.gone_checks >= 1);
     assert!(
         h.ns_cascades >= 1,

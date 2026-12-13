@@ -93,7 +93,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
+fn parse_csv_line(line: &str) -> Result<Vec<String>, &'static str> {
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -109,8 +109,11 @@ fn parse_csv_line(line: &str) -> Vec<String> {
             _ => cur.push(c),
         }
     }
+    if quoted {
+        return Err("unterminated quoted field");
+    }
     fields.push(cur);
-    fields
+    Ok(fields)
 }
 
 impl StaticTokenAuthenticator {
@@ -123,12 +126,12 @@ impl StaticTokenAuthenticator {
                     "token #{i} must be {MIN_TOKEN_LEN}..={MAX_TOKEN_LEN} bytes"
                 )));
             }
-            if token
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            {
+            // Exactly the bytes an HTTP `Authorization` header can carry and the server
+            // can read back (`HeaderValue::to_str`): visible ASCII. Anything else would
+            // load fine and then be rejected with 401 on every request.
+            if !token.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(AuthConfigError(format!(
-                    "token #{i} contains whitespace or control characters"
+                    "token #{i} must consist of visible ASCII characters only"
                 )));
             }
             if matches!(identity, CallerIdentity::Anonymous) {
@@ -158,11 +161,20 @@ impl StaticTokenAuthenticator {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let fields = parse_csv_line(line);
+            let n = lineno.saturating_add(1);
+            // Errors name the line, never its content (the token).
+            let fields = parse_csv_line(line)
+                .map_err(|e| AuthConfigError(format!("token file line {n}: {e}")))?;
+            if !(2..=4).contains(&fields.len()) {
+                return Err(AuthConfigError(format!(
+                    "token file line {n} must have token,user[,uid[,\"group1,group2\"]] \
+                     ({} columns found; quote a multi-group field)",
+                    fields.len()
+                )));
+            }
             let (Some(token), Some(user)) = (fields.first(), fields.get(1)) else {
                 return Err(AuthConfigError(format!(
-                    "token file line {} needs at least token,user",
-                    lineno.saturating_add(1)
+                    "token file line {n} needs at least token,user"
                 )));
             };
             let groups: Vec<String> = fields
@@ -263,5 +275,29 @@ mod tests {
         .is_err());
         let dbg = format!("{a:?}");
         assert!(!dbg.contains("admin-token-0123456789"));
+    }
+
+    #[test]
+    fn malformed_rows_and_header_incompatible_tokens_are_rejected() {
+        // Unquoted multi-group field: would silently drop "ops".
+        let e = StaticTokenAuthenticator::from_csv("user-token-0123456789a,alice,4,dev,ops")
+            .unwrap_err();
+        assert!(e.0.contains("line 1") && !e.0.contains("user-token"));
+        // Unterminated quote.
+        let e = StaticTokenAuthenticator::from_csv(
+            "ok-token-0123456789abc,a,1\nuser-token-0123456789a,alice,4,\"dev,ops",
+        )
+        .unwrap_err();
+        assert!(e.0.contains("line 2") && !e.0.contains("user-token"));
+        // Non-ASCII token: the HTTP layer could never accept it.
+        let e = StaticTokenAuthenticator::from_csv("tokén-0123456789abcdef,alice,4").unwrap_err();
+        assert!(!e.0.contains("tokén") && e.0.contains("visible ASCII"));
+        // Correctly quoted group lists stay valid.
+        let a = StaticTokenAuthenticator::from_csv("user-token-0123456789a,alice,4,\"dev,ops\"")
+            .unwrap();
+        assert!(matches!(
+            a.verify("user-token-0123456789a"),
+            Some(CallerIdentity::User { groups, .. }) if groups == vec!["dev", "ops"]
+        ));
     }
 }

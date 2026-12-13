@@ -425,6 +425,7 @@ async fn e2e_scenario_4_and_5_authz_403_cas_409_watch_410_and_kubeconfig() {
         &base,
         NODE_A,
         "coracle-standalone",
+        None,
     ))
     .unwrap();
     assert_eq!(
@@ -782,13 +783,32 @@ async fn e2e_background_controllers_schedule_with_system_clock() {
         &node_obj("worker-1"),
     )
     .await;
-    post(
-        &http,
-        &format!("{base}{LEASES}"),
-        NODE_W1,
-        &lease_obj("kube-node-lease", "worker-1", 40),
-    )
-    .await;
+    // The request carries a clearly stale renewTime; the server must stamp its own
+    // wall-clock time, observed between the instants just before and after the call.
+    let wall_ms = || {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    let mut lease = lease_obj("kube-node-lease", "worker-1", 40);
+    lease["spec"]["renewTime"] = serde_json::json!("2001-01-01T00:00:00.000000Z");
+    let before_ms = wall_ms();
+    let created: serde_json::Value = post(&http, &format!("{base}{LEASES}"), NODE_W1, &lease)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let after_ms = wall_ms();
+    let stamped =
+        coracle_local::wire::parse_time(created["spec"]["renewTime"].as_str().unwrap()).unwrap();
+    assert!(
+        (before_ms..=after_ms).contains(&stamped),
+        "renewTime {stamped} must be the server wall clock within [{before_ms}, {after_ms}]"
+    );
     post(
         &http,
         &format!("{base}/api/v1/namespaces/default/pods"),
@@ -815,12 +835,14 @@ async fn e2e_background_controllers_schedule_with_system_clock() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(bound.as_deref(), Some("worker-1"));
-    // Lease renewTime is stamped from the real clock, not t=0
+    // The stored Lease keeps the server-stamped (not the requested) renewTime.
     let lease: serde_json::Value = get(&http, &format!("{base}{LEASES}/worker-1"), NODE_W1)
         .await
         .json()
         .await
         .unwrap();
-    assert!(lease["spec"]["renewTime"].as_str().unwrap() > "2020");
+    let stored =
+        coracle_local::wire::parse_time(lease["spec"]["renewTime"].as_str().unwrap()).unwrap();
+    assert!(stored >= stamped && stored <= wall_ms());
     srv.shutdown().await;
 }

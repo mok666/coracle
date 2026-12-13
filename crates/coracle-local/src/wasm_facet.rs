@@ -1,15 +1,19 @@
 use coracle_ports::{
     ApiError, FacetId, FacetSupervisorPort, KubeObject, ResourceKey, ResourceKind,
 };
-use coracle_wasm::{FacetEvalRequest, FacetEvalResponse};
+use coracle_wasm::{FacetEvalRequest, FacetEvalResponse, CORACLE_WASM_ABI_VERSION};
 use core::fmt;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use wasmtime::{Config, Engine, Instance, Linker, Module, Store, TypedFunc};
 
+/// Fuel granted to the startup ABI probe (independent of the per-request limit).
+const ABI_PROBE_FUEL: u64 = 50_000_000;
+
 struct WasmFacetInstance {
     store: Store<()>,
+    abi_fn: TypedFunc<(), u32>,
     reset_fn: TypedFunc<(), ()>,
     push_fn: TypedFunc<(u64, u32), ()>,
     eval_fn: TypedFunc<(), u32>,
@@ -38,6 +42,11 @@ impl WasmFacetInstance {
                     reason: format!("failed to instantiate coracle_wasm.wasm: {e}"),
                 })?;
 
+        let abi_fn = instance
+            .get_typed_func::<(), u32>(&mut store, "coracle_abi_version")
+            .map_err(|e| ApiError::Invalid {
+                reason: format!("missing coracle_abi_version export: {e}"),
+            })?;
         let reset_fn = instance
             .get_typed_func::<(), ()>(&mut store, "coracle_facet_reset")
             .map_err(|e| ApiError::Invalid {
@@ -61,11 +70,20 @@ impl WasmFacetInstance {
 
         Ok(Self {
             store,
+            abi_fn,
             reset_fn,
             push_fn,
             eval_fn,
             read_fn,
         })
+    }
+
+    fn abi_version(&mut self) -> Result<u32, ApiError> {
+        self.abi_fn
+            .call(&mut self.store, ())
+            .map_err(|e| ApiError::Invalid {
+                reason: format!("wasmtime coracle_abi_version trapped: {e}"),
+            })
     }
 
     fn eval(
@@ -203,6 +221,31 @@ impl WasmtimeFacetSupervisor {
                 ),
             });
         }
+        // Validate the guest ABI *before* the server reports ready: a throw-away instance
+        // (no SQLite) must expose every export with the exact signature, report the ABI
+        // version this host speaks, and answer a real request.
+        // The probe checks the ABI, not the per-request budget, so it gets enough fuel
+        // even when the configured per-request limit is deliberately tiny.
+        let probe_fuel = fuel_limit.max(ABI_PROBE_FUEL);
+        let mut probe = WasmFacetInstance::instantiate(&engine, &module, probe_fuel)?;
+        let abi = probe.abi_version()?;
+        if abi != CORACLE_WASM_ABI_VERSION {
+            return Err(ApiError::Invalid {
+                reason: format!(
+                    "coracle_wasm.wasm ABI version {abi} is not supported (host speaks {CORACLE_WASM_ABI_VERSION})"
+                ),
+            });
+        }
+        match probe.eval(&FacetEvalRequest::Stats, probe_fuel)? {
+            FacetEvalResponse::Stats { abi_version, .. }
+                if abi_version == CORACLE_WASM_ABI_VERSION => {}
+            _ => {
+                return Err(ApiError::Invalid {
+                    reason: "coracle_wasm.wasm answered the ABI probe incorrectly".to_owned(),
+                });
+            }
+        }
+        drop(probe);
 
         let mut sup = Self {
             facets_dir: facets_dir.to_path_buf(),
@@ -332,6 +375,15 @@ impl WasmtimeFacetSupervisor {
                 facet: facet.clone(),
             });
         }
+        if slot.wasm.is_none() {
+            // Alive but without an instance: a previous re-instantiation after a trap
+            // failed. Retry it now (an explicit `abort()` is `alive = false` instead).
+            slot.wasm = Some(WasmFacetInstance::instantiate(
+                &self.engine,
+                &self.module,
+                fresh_fuel,
+            )?);
+        }
         let wasm = slot
             .wasm
             .as_mut()
@@ -342,13 +394,14 @@ impl WasmtimeFacetSupervisor {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 slot.trap_count = slot.trap_count.saturating_add(1);
-                // Drop the poisoned instance first, then install a fresh one.
+                // Drop the poisoned instance first, then install a fresh one. If that
+                // fails the slot stays "pending regeneration" and the next call retries.
                 slot.wasm = None;
-                slot.wasm = Some(WasmFacetInstance::instantiate(
-                    &self.engine,
-                    &self.module,
-                    fresh_fuel,
-                )?);
+                if let Ok(fresh) =
+                    WasmFacetInstance::instantiate(&self.engine, &self.module, fresh_fuel)
+                {
+                    slot.wasm = Some(fresh);
+                }
                 Err(err)
             }
         }
@@ -429,7 +482,7 @@ fn open_facet_sqlite(path: &Path) -> Result<Connection, ApiError> {
     })?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          CREATE TABLE IF NOT EXISTS objects (
              kind TEXT NOT NULL,
              namespace TEXT NOT NULL,
@@ -603,8 +656,16 @@ impl FacetSupervisorPort for WasmtimeFacetSupervisor {
                 current_rv: None,
             },
         )?;
-        if let FacetEvalResponse::Error { error, .. } = eval_resp {
-            return Err(error);
+        match eval_resp {
+            FacetEvalResponse::Ok => {}
+            FacetEvalResponse::Error { error, .. } => return Err(error),
+            // Anything else is a guest protocol violation: never treat it as a
+            // successful validation (nothing is written).
+            FacetEvalResponse::Filtered { .. } | FacetEvalResponse::Stats { .. } => {
+                return Err(ApiError::Invalid {
+                    reason: "facet guest returned a non-validation response to a write".to_owned(),
+                });
+            }
         }
         let slot = self
             .slots

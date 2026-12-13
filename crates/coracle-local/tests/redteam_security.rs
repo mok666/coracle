@@ -12,6 +12,7 @@ mod common;
 
 use common::*;
 use coracle_local::start_server;
+use coracle_ports::StateStorePort;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -328,12 +329,16 @@ async fn redteam_path_body_confusion_is_rejected_400() {
 /// Namespace / name path traversal never escapes `facets/` nor creates files.
 #[tokio::test]
 async fn redteam_path_traversal_is_rejected_without_fs_escape() {
-    let dir = TempDir::new().unwrap();
-    let srv = start_server(test_config(dir.path())).await.unwrap();
+    // A test-private outer directory: the data directory is its child, so "escape"
+    // targets are checked inside an isolated tree (never a shared fixed path).
+    let outer = TempDir::new().unwrap();
+    let data = outer.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let srv = start_server(test_config(&data)).await.unwrap();
     let base = srv.base_url();
     let http = Client::new();
     bootstrap(&http, &base).await;
-    let before = list_files(dir.path());
+    let before = list_files(&data);
 
     // (Literal `..` / `%2E%2E` segments are normalized away by the HTTP client (WHATWG URL),
     // so only percent-encoded traversal reaches the server.)
@@ -385,7 +390,7 @@ async fn redteam_path_traversal_is_rejected_without_fs_escape() {
         .as_u16();
         assert!(code == 400 || code == 404, "{name} -> {code}");
     }
-    let after = list_files(dir.path());
+    let after = list_files(&data);
     let new_files: Vec<_> = after.iter().filter(|f| !before.contains(f)).collect();
     assert!(
         new_files
@@ -393,7 +398,13 @@ async fn redteam_path_traversal_is_rejected_without_fs_escape() {
             .all(|f| f.starts_with("facets/ns-default.sqlite") || f.starts_with("cluster.sqlite")),
         "unexpected files created: {new_files:?}"
     );
-    assert!(!dir.path().parent().unwrap().join("escape").exists());
+    assert!(!outer.path().join("escape").exists());
+    // Nothing at all was created next to the data directory.
+    let siblings: Vec<_> = std::fs::read_dir(outer.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(siblings, vec![std::ffi::OsString::from("data")]);
     healthy(&http, &base).await;
     srv.shutdown().await;
 }
@@ -914,18 +925,22 @@ async fn redteam_secret_values_never_leak() {
         .unwrap();
     assert!(!text.contains("HUNTER2"));
     assert!(!text.contains("SFVOVEVSMi1MRUFLLUNBTkFSWQ"));
-    // Duplicate create error body
-    let text = post(
+    // Duplicate create: rejected with a 409 Status that carries neither the plaintext
+    // nor the base64 form of the value.
+    let resp = post(
         &http,
         &url,
         ADMIN,
         &secret_obj("default", "s1", "pw", b"HUNTER2-LEAK-CANARY"),
     )
-    .await
-    .text()
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(resp.status(), 409);
+    let text = resp.text().await.unwrap();
+    let status: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(status["kind"], "Status");
+    assert_eq!(status["code"], 409);
     assert!(!text.contains("HUNTER2"));
+    assert!(!text.contains("SFVOVEVSMi1MRUFLLUNBTkFSWQ"));
     // Bookmark frames carry only RV metadata
     let resp = get(
         &http,
@@ -936,14 +951,26 @@ async fn redteam_secret_values_never_leak() {
         ADMIN,
     )
     .await;
+    assert_eq!(resp.status(), 200);
     let mut w = WatchReader::new(resp);
-    while let Some(ev) = w.next(Duration::from_secs(2)).await {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_bookmark = false;
+    while let Some(ev) = w
+        .next(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
         if ev["type"] == "BOOKMARK" {
             assert!(!ev.to_string().contains("SFVOVEVS"));
+            assert!(!ev.to_string().contains("HUNTER2"));
             assert!(ev["object"].get("data").is_none());
+            saw_bookmark = true;
             break;
         }
     }
+    assert!(
+        saw_bookmark,
+        "the Secret Watch must deliver its BOOKMARK frame"
+    );
     // Debug of the runtime never prints secret bytes
     let dbg = format!("{:?}", srv.runtime());
     assert!(!dbg.contains("HUNTER2"));
@@ -955,7 +982,12 @@ async fn redteam_secret_values_never_leak() {
 /// and hostile values cannot inject keys.
 #[test]
 fn redteam_kubeconfig_is_real_yaml_and_injection_safe() {
-    let kc = coracle_local::generate_kubeconfig("https://10.0.0.1:6443", "tok-123", "coracle");
+    let kc = coracle_local::generate_kubeconfig(
+        "https://10.0.0.1:6443",
+        "tok-123",
+        "coracle",
+        Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+    );
     let v: serde_yaml::Value = serde_yaml::from_str(&kc).unwrap();
     assert_eq!(v["apiVersion"].as_str(), Some("v1"));
     assert_eq!(v["kind"].as_str(), Some("Config"));
@@ -964,6 +996,18 @@ fn redteam_kubeconfig_is_real_yaml_and_injection_safe() {
         v["clusters"][0]["cluster"]["server"].as_str(),
         Some("https://10.0.0.1:6443")
     );
+    // The CA is embedded so client-go verifies the https endpoint (and only then sends
+    // the bearer token).
+    let ca = v["clusters"][0]["cluster"]["certificate-authority-data"]
+        .as_str()
+        .unwrap();
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(ca)
+        .unwrap();
+    assert!(String::from_utf8(decoded)
+        .unwrap()
+        .starts_with("-----BEGIN CERTIFICATE-----"));
     assert_eq!(v["users"][0]["name"].as_str(), Some("coracle-client"));
     assert_eq!(v["users"][0]["user"]["token"].as_str(), Some("tok-123"));
     assert_eq!(
@@ -980,7 +1024,7 @@ fn redteam_kubeconfig_is_real_yaml_and_injection_safe() {
     assert!(v.get("server").is_none() && v.get("token").is_none());
 
     let evil_token = "x\"\n  injected: true\nkind: Evil #";
-    let kc = coracle_local::generate_kubeconfig("http://h:1", evil_token, "n: {a}");
+    let kc = coracle_local::generate_kubeconfig("http://h:1", evil_token, "n: {a}", None);
     let v: serde_yaml::Value = serde_yaml::from_str(&kc).unwrap();
     assert_eq!(v["kind"].as_str(), Some("Config"));
     assert_eq!(v["users"][0]["user"]["token"].as_str(), Some(evil_token));
@@ -1246,4 +1290,323 @@ async fn redteam_invalid_object_names_cannot_brick_restart() {
     .await;
     assert_eq!(resp.status(), 200);
     srv.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (CodeRabbit review 6319971983) attack regressions
+// ---------------------------------------------------------------------------
+
+async fn delete_with(http: &Client, url: &str, token: &str, body: &Value) -> reqwest::Response {
+    auth(http.delete(url), token)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A controller holding a stale uid / resourceVersion cannot delete the replacement
+/// object (ConfigMap or Namespace) that now owns the name: 409 and nothing changes.
+#[tokio::test]
+async fn redteam_stale_delete_preconditions_cannot_hit_a_replacement() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let url = format!("{base}/api/v1/namespaces/default/configmaps");
+    let old: Value = post(&http, &url, ADMIN, &cm_obj("default", "c", &[], &[]))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        auth(http.delete(format!("{url}/c")), ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let replacement: Value = post(&http, &url, ADMIN, &cm_obj("default", "c", &[], &[]))
+        .await
+        .json()
+        .await
+        .unwrap();
+    for pre in [
+        json!({"uid": old["metadata"]["uid"]}),
+        json!({"resourceVersion": old["metadata"]["resourceVersion"]}),
+    ] {
+        let body = json!({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": pre});
+        let resp = delete_with(&http, &format!("{url}/c"), ADMIN, &body).await;
+        assert_eq!(resp.status(), 409, "{pre}");
+        let status: Value = resp.json().await.unwrap();
+        assert_eq!(status["reason"], "Conflict");
+    }
+    let still: Value = get(&http, &format!("{url}/c"), ADMIN)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still["metadata"]["uid"], replacement["metadata"]["uid"]);
+    // Malformed DeleteOptions are rejected before any effect.
+    for bad in [
+        json!([1]),
+        json!({"preconditions": "x"}),
+        json!({"kind": "Pod"}),
+    ] {
+        assert_eq!(
+            delete_with(&http, &format!("{url}/c"), ADMIN, &bad)
+                .await
+                .status(),
+            400,
+            "{bad}"
+        );
+    }
+    // Namespace: a stale uid never starts the cascade.
+    let ns_url = format!("{base}/api/v1/namespaces/default");
+    let body = json!({"kind": "DeleteOptions", "preconditions": {"uid": "uid-0"}});
+    assert_eq!(
+        delete_with(&http, &ns_url, ADMIN, &body).await.status(),
+        409
+    );
+    assert_eq!(get(&http, &format!("{url}/c"), ADMIN).await.status(), 200);
+    let ns: Value = get(&http, &ns_url, ADMIN).await.json().await.unwrap();
+    assert_eq!(ns["status"]["phase"], "Active");
+    // Matching preconditions delete.
+    let body = json!({"kind": "DeleteOptions", "preconditions": {
+        "uid": replacement["metadata"]["uid"],
+        "resourceVersion": replacement["metadata"]["resourceVersion"]}});
+    assert_eq!(
+        delete_with(&http, &format!("{url}/c"), ADMIN, &body)
+            .await
+            .status(),
+        200
+    );
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// Namespace DELETE authority cannot bypass Finalizer holds: a held Secret survives the
+/// cascade (terminating, data intact) until its owner releases it.
+#[tokio::test]
+async fn redteam_namespace_cascade_cannot_bypass_finalizer_holds() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    post(
+        &http,
+        &format!("{base}/api/v1/namespaces"),
+        ADMIN,
+        &ns_obj("vault"),
+    )
+    .await;
+    let url = format!("{base}/api/v1/namespaces/vault/secrets");
+    let mut sec = secret_obj("vault", "held", "k", b"KEEP");
+    sec["metadata"]["finalizers"] = json!(["example.com/backup"]);
+    assert_eq!(post(&http, &url, ADMIN, &sec).await.status(), 201);
+    assert_eq!(
+        auth(
+            http.delete(format!("{base}/api/v1/namespaces/vault")),
+            ADMIN
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    for _ in 0..3 {
+        let _ = srv.runtime().cp.lock().unwrap().reconcile_facets();
+    }
+    let held: Value = get(&http, &format!("{url}/held"), ADMIN)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(held["metadata"]["deletionTimestamp"].is_string());
+    assert!(held["data"]["k"].is_string(), "held data is intact");
+    assert!(dir.path().join("facets").join("ns-vault.sqlite").exists());
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// Plain HTTP (bearer tokens in cleartext) is refused on a non-loopback bind before any
+/// state is opened; TLS on the same address is accepted.
+#[tokio::test]
+async fn redteam_cleartext_listener_is_loopback_only() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.bind_addr = "0.0.0.0:0".parse().unwrap();
+    let err = start_server(cfg).await.unwrap_err();
+    assert!(err.to_string().contains("plain HTTP"), "{err}");
+    assert!(!dir.path().join("cluster.sqlite").exists());
+
+    let mut cfg = test_config(dir.path());
+    cfg.bind_addr = "0.0.0.0:0".parse().unwrap();
+    cfg.tls = Some(coracle_local::tls::generate(&["localhost".to_owned()]).unwrap());
+    let srv = start_server(cfg).await.unwrap();
+    assert!(srv.base_url().starts_with("https://"));
+    srv.shutdown().await;
+}
+
+/// A second Supervisor on the same data directory is rejected before it opens or
+/// replays any state (no RV reuse, no snapshot overwrite); the first keeps serving.
+#[tokio::test]
+async fn redteam_second_supervisor_cannot_hijack_the_data_directory() {
+    let dir = TempDir::new().unwrap();
+    let first = start_server(test_config(dir.path())).await.unwrap();
+    let base = first.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let rv_before = first.runtime().cp.lock().unwrap().store().current_rv();
+
+    let err = start_server(test_config(dir.path())).await.unwrap_err();
+    assert!(err.to_string().contains("already in use"), "{err}");
+
+    // The first process still allocates strictly increasing RVs.
+    let cm: Value = post(
+        &http,
+        &format!("{base}/api/v1/namespaces/default/configmaps"),
+        ADMIN,
+        &cm_obj("default", "after", &[], &[]),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(rv_of(&cm) > rv_before.value());
+    first.shutdown().await;
+    // Ownership is released with the runtime: a successor can start.
+    let second = start_server(test_config(dir.path())).await.unwrap();
+    second.shutdown().await;
+}
+
+/// A guest module without the Coracle ABI (no exports) is rejected at startup — before
+/// the listener reports ready — instead of failing on the first namespaced write.
+#[tokio::test]
+async fn redteam_wasm_without_the_guest_abi_is_rejected_at_startup() {
+    let dir = TempDir::new().unwrap();
+    let bogus = dir.path().join("empty.wasm");
+    // Smallest valid module: magic + version, no imports, no exports.
+    std::fs::write(&bogus, b"\0asm\x01\0\0\0").unwrap();
+    let mut cfg = test_config(&dir.path().join("data"));
+    cfg.wasm_module_path = bogus;
+    let err = start_server(cfg).await.unwrap_err();
+    assert!(err.to_string().contains("coracle_abi_version"), "{err}");
+}
+
+/// NodeRestriction derives Secret / ConfigMap access from *every* delivered Pod field
+/// (initContainers, projected volume sources): the bound node can read exactly those
+/// and nothing else.
+#[tokio::test]
+async fn redteam_node_reads_only_refs_from_init_and_projected_sources() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    post(
+        &http,
+        &format!("{base}/api/v1/nodes"),
+        NODE_A,
+        &node_obj("node-a"),
+    )
+    .await;
+    post(
+        &http,
+        &format!("{base}{LEASES}"),
+        NODE_A,
+        &lease_obj("kube-node-lease", "node-a", 3600),
+    )
+    .await;
+    let secrets = format!("{base}/api/v1/namespaces/default/secrets");
+    let cms = format!("{base}/api/v1/namespaces/default/configmaps");
+    for name in ["init-sec", "proj-sec", "other-sec"] {
+        post(
+            &http,
+            &secrets,
+            ADMIN,
+            &secret_obj("default", name, "k", b"v"),
+        )
+        .await;
+    }
+    post(&http, &cms, ADMIN, &cm_obj("default", "proj-cm", &[], &[])).await;
+    let pod = json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": "p", "namespace": "default"},
+        "spec": {
+            "containers": [{"name": "app", "image": "nginx"}],
+            "initContainers": [{"name": "init", "image": "busybox",
+                "env": [{"name": "X", "valueFrom": {"secretKeyRef": {"name": "init-sec", "key": "k"}}}]}],
+            "volumes": [{"name": "proj", "projected": {"sources": [
+                {"secret": {"name": "proj-sec"}}, {"configMap": {"name": "proj-cm"}}]}}]
+        }
+    });
+    assert_eq!(
+        post(
+            &http,
+            &format!("{base}/api/v1/namespaces/default/pods"),
+            ADMIN,
+            &pod
+        )
+        .await
+        .status(),
+        201
+    );
+    let scheduled = srv
+        .runtime()
+        .cp
+        .lock()
+        .unwrap()
+        .schedule_pending_pods()
+        .unwrap();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(
+        get(&http, &format!("{secrets}/init-sec"), NODE_A)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        get(&http, &format!("{secrets}/proj-sec"), NODE_A)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        get(&http, &format!("{cms}/proj-cm"), NODE_A).await.status(),
+        200
+    );
+    assert_eq!(
+        get(&http, &format!("{secrets}/other-sec"), NODE_A)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        get(&http, &format!("{secrets}/proj-sec"), NODE_B)
+            .await
+            .status(),
+        403
+    );
+    healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// The kubeconfig generator reads tokens from a file (or stdin), never from argv; an
+/// empty or multi-line token source is refused.
+#[test]
+fn redteam_kubeconfig_token_comes_from_a_protected_source() {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("token");
+    std::fs::write(&f, "node-token-0123456789\n").unwrap();
+    assert_eq!(
+        coracle_local::read_token_source(f.to_str().unwrap()).unwrap(),
+        "node-token-0123456789"
+    );
+    std::fs::write(&f, "\n").unwrap();
+    assert!(coracle_local::read_token_source(f.to_str().unwrap()).is_err());
+    std::fs::write(&f, "a-token\nsecond-token\n").unwrap();
+    assert!(coracle_local::read_token_source(f.to_str().unwrap()).is_err());
 }

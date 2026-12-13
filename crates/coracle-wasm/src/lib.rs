@@ -1,10 +1,10 @@
-#![allow(unsafe_code)]
 //! Vendor-neutral `wasm32` guest artifact executing `coracle-core` identically across
 //! Adapter 1 (Cloudflare Workers / `workerd` `ctx.facets`) and
 //! Adapter 2 (Standalone Isolated Runtime / `wasmtime` Child Facets).
 //!
 //! Zero cloud SDK dependencies, zero WASI imports, zero OS I/O, and zero `unsafe {}`
-//! blocks (`#[allow(unsafe_code)]` is strictly for `#[no_mangle]` Wasm export symbols).
+//! blocks. `unsafe_code` is denied crate-wide; only the individual `#[no_mangle]` Wasm
+//! export symbols carry an item-level `#[allow(unsafe_code)]`.
 
 use coracle_core::{
     check_cas, validate_meta, AdapterProfile, Authorizer, ControlPlane, FieldSelector,
@@ -78,8 +78,22 @@ pub fn eval_facet_request(req: FacetEvalRequest, eval_count: u64) -> FacetEvalRe
                     error,
                 };
             }
-            if let (Some(exp), Some(cur)) = (expected_rv, current_rv) {
-                if let Err(error) = check_cas(exp, cur) {
+            match (expected_rv, current_rv) {
+                (None, None) => {}
+                (Some(exp), Some(cur)) => {
+                    if let Err(error) = check_cas(exp, cur) {
+                        return FacetEvalResponse::Error {
+                            status_code: error.status_code(),
+                            error,
+                        };
+                    }
+                }
+                // A CAS request with only one side can never be checked: reject it
+                // instead of reporting a comparison that never happened as success.
+                (Some(_), None) | (None, Some(_)) => {
+                    let error = ApiError::Invalid {
+                        reason: "CAS requires both expected_rv and current_rv".to_owned(),
+                    };
                     return FacetEvalResponse::Error {
                         status_code: error.status_code(),
                         error,
@@ -166,12 +180,14 @@ impl GuestMailbox {
 static GUEST_MAILBOX: Mutex<GuestMailbox> = Mutex::new(GuestMailbox::new());
 
 /// Wasm export: returns ABI version.
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
 #[no_mangle]
 pub extern "C" fn coracle_abi_version() -> u32 {
     CORACLE_WASM_ABI_VERSION
 }
 
 /// Wasm export: clears request and response staging buffers before a new call.
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
 #[no_mangle]
 pub extern "C" fn coracle_facet_reset() {
     if let Ok(mut guard) = GUEST_MAILBOX.lock() {
@@ -182,6 +198,7 @@ pub extern "C" fn coracle_facet_reset() {
 
 /// Wasm export: appends up to 8 little-endian bytes into the guest request buffer.
 /// Zero raw pointer dereferences — 100% memory-safe inside isolated Wasm linear memory.
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
 #[no_mangle]
 pub extern "C" fn coracle_facet_push_chunk(chunk: u64, byte_len: u32) {
     let take = (byte_len as usize).min(8);
@@ -193,6 +210,7 @@ pub extern "C" fn coracle_facet_push_chunk(chunk: u64, byte_len: u32) {
 
 /// Wasm export: evaluates the staged JSON `FacetEvalRequest` through `coracle-core`,
 /// stages the JSON `FacetEvalResponse`, and returns its byte length.
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
 #[no_mangle]
 pub extern "C" fn coracle_facet_eval() -> u32 {
     let Ok(mut guard) = GUEST_MAILBOX.lock() else {
@@ -222,6 +240,7 @@ pub extern "C" fn coracle_facet_eval() -> u32 {
 }
 
 /// Wasm export: reads up to 8 little-endian bytes from the staged response buffer at `offset`.
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
 #[no_mangle]
 pub extern "C" fn coracle_facet_read_chunk(offset: u32) -> u64 {
     let Ok(guard) = GUEST_MAILBOX.lock() else {
@@ -429,6 +448,43 @@ impl WasmGuestRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_cas_inputs_are_rejected_not_silently_ok() {
+        let cm = KubeObject::ConfigMap(coracle_ports::ConfigMap {
+            meta: coracle_ports::ObjectMeta::new("c", Some("default".to_owned())),
+            data: std::collections::BTreeMap::new(),
+        });
+        let rv = ResourceVersion::new;
+        let eval = |expected_rv, current_rv| {
+            eval_facet_request(
+                FacetEvalRequest::ValidateAndCheckCas {
+                    object: cm.clone(),
+                    expected_rv,
+                    current_rv,
+                },
+                1,
+            )
+        };
+        assert_eq!(eval(None, None), FacetEvalResponse::Ok);
+        assert_eq!(eval(Some(rv(3)), Some(rv(3))), FacetEvalResponse::Ok);
+        assert!(matches!(
+            eval(Some(rv(3)), Some(rv(4))),
+            FacetEvalResponse::Error {
+                status_code: 409,
+                ..
+            }
+        ));
+        for (e, c) in [(Some(rv(3)), None), (None, Some(rv(3)))] {
+            assert!(matches!(
+                eval(e, c),
+                FacetEvalResponse::Error {
+                    status_code: 422,
+                    ..
+                }
+            ));
+        }
+    }
 
     #[test]
     fn wasm_guest_discovery_and_fail_closed_anonymous() {

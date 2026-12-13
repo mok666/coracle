@@ -62,6 +62,16 @@ async fn json_of(resp: reqwest::Response, want: u16, what: &str) -> Value {
     body
 }
 
+fn advance_clock(srv: &RunningServer, ms: u64) {
+    srv.runtime()
+        .cp
+        .lock()
+        .unwrap()
+        .clock_mut()
+        .advance(ms)
+        .unwrap();
+}
+
 async fn delete(http: &Client, url: &str, token: &str) -> reqwest::Response {
     auth(http.delete(url), token).send().await.unwrap()
 }
@@ -428,7 +438,12 @@ async fn namespace_delete_cascades_through_the_child_facet_lifecycle() {
     })
     .await;
     let w = get(&http, &format!("{ns_url}?watch=true"), ADMIN).await;
-    let ns_watch = WatchReader::new(w);
+    assert_eq!(w.status(), 200);
+    let mut ns_watch = WatchReader::new(w);
+    wait_frame(&mut ns_watch, Duration::from_secs(5), |e| {
+        e["type"] == "ADDED" && e["object"]["metadata"]["name"] == "team"
+    })
+    .await;
 
     // Unauthorized: denied.
     assert_eq!(
@@ -463,6 +478,14 @@ async fn namespace_delete_cascades_through_the_child_facet_lifecycle() {
     })
     .await;
     assert_eq!(ev["object"]["metadata"]["namespace"], "team");
+    // The Namespace Watch observes the transition to Terminating.
+    let ev = wait_frame(&mut ns_watch, Duration::from_secs(5), |e| {
+        e["object"]["metadata"]["name"] == "team"
+    })
+    .await;
+    assert_eq!(ev["type"], "MODIFIED");
+    assert_eq!(ev["object"]["status"]["phase"], "Terminating");
+    drop(ns_watch);
     // NamespaceLifecycle: no new objects while Terminating.
     assert_eq!(
         post(
@@ -496,6 +519,17 @@ async fn namespace_delete_cascades_through_the_child_facet_lifecycle() {
     )
     .await;
     assert_eq!(still["status"]["phase"], "Terminating");
+    // A fresh Watch after the restart must see the final DELETED of the Namespace.
+    // (History does not survive a restart, so it starts "now" with a synthetic ADDED.)
+    let w = get(&http, &format!("{ns_url}?watch=true"), ADMIN).await;
+    assert_eq!(w.status(), 200);
+    let mut ns_watch = WatchReader::new(w);
+    let ev = wait_frame(&mut ns_watch, Duration::from_secs(5), |e| {
+        e["object"]["metadata"]["name"] == "team"
+    })
+    .await;
+    assert_eq!(ev["type"], "ADDED");
+    assert_eq!(ev["object"]["status"]["phase"], "Terminating");
 
     // Releasing the last finalizer lets the reconciler finish the cascade.
     json_of(
@@ -516,6 +550,12 @@ async fn namespace_delete_cascades_through_the_child_facet_lifecycle() {
         get(&http, &format!("{ns_url}/team"), ADMIN).await.status(),
         404
     );
+    let ev = wait_frame(&mut ns_watch, Duration::from_secs(5), |e| {
+        e["object"]["metadata"]["name"] == "team"
+    })
+    .await;
+    assert_eq!(ev["type"], "DELETED");
+    drop(ns_watch);
     assert_eq!(get(&http, &team("pods/held"), ADMIN).await.status(), 404);
     assert!(!facet_file.exists(), "Child Facet SQLite must be deleted");
     {
@@ -526,7 +566,6 @@ async fn namespace_delete_cascades_through_the_child_facet_lifecycle() {
             .active_facets()
             .contains(&FacetId::Namespace("team".to_owned())));
     }
-    drop(ns_watch);
     // The name is reusable and starts empty.
     json_of(
         post(&http, &ns_url, ADMIN, &ns_obj("team")).await,
@@ -571,7 +610,16 @@ async fn node_lease_updates_keep_metadata_and_spec() {
     )
     .await;
     let item = format!("{base}{LEASES}/node-a");
-    let server_now = created["spec"]["renewTime"].clone();
+    let start_ms = 1_765_584_000_000u64;
+    assert_eq!(
+        created["spec"]["renewTime"],
+        coracle_local::wire::format_micro_time(start_ms),
+        "create stamps the server clock"
+    );
+    // Advance the server clock before every write: each write must stamp *its own*
+    // server time (not echo the stored or the requested renewTime).
+    advance_clock(&srv, 5_000);
+    let server_now = json!(coracle_local::wire::format_micro_time(start_ms + 5_000));
 
     let mut body = created.clone();
     body["metadata"]["labels"] = json!({"team": "infra", "zone": "z1"});
@@ -592,7 +640,12 @@ async fn node_lease_updates_keep_metadata_and_spec() {
     );
     assert_eq!(updated["metadata"]["uid"], created["metadata"]["uid"]);
     assert!(rv_of(&updated) > rv_of(&created));
+    assert_eq!(
+        json_of(get(&http, &item, NODE_A).await, 200, "get lease").await["spec"]["renewTime"],
+        server_now
+    );
 
+    advance_clock(&srv, 7_000);
     let patched = json_of(
         patch(
             &http,
@@ -608,6 +661,15 @@ async fn node_lease_updates_keep_metadata_and_spec() {
     .await;
     assert_eq!(patched["metadata"]["labels"]["zone"], "z1");
     assert_eq!(patched["metadata"]["labels"]["extra"], "1");
+    let patched_now = json!(coracle_local::wire::format_micro_time(start_ms + 12_000));
+    assert_eq!(
+        patched["spec"]["renewTime"], patched_now,
+        "PATCH stamps its own time"
+    );
+    assert_eq!(
+        json_of(get(&http, &item, NODE_A).await, 200, "get lease").await["spec"]["renewTime"],
+        patched_now
+    );
     assert_eq!(patched["spec"]["holderIdentity"], "node-a-kubelet");
     // Stale RV is a conflict; another node cannot touch it.
     assert_eq!(put(&http, &item, NODE_A, &body).await.status(), 409);
@@ -991,8 +1053,46 @@ async fn disconnected_idle_watch_releases_its_pump() {
     srv.shutdown().await;
 }
 
+/// Publishes 128 large MODIFIED events (`payload_kib` each) — far more than a stalled
+/// Watch's frame queue plus socket buffers can hold.
+fn flood_configmap(srv: &RunningServer, payload_kib: usize) {
+    let mut cp = srv.runtime().cp.lock().unwrap();
+    let admin = coracle_ports::CallerIdentity::ClusterAdmin;
+    let key = coracle_ports::ResourceKey::namespaced(
+        coracle_ports::ResourceKind::ConfigMap,
+        "default",
+        "big",
+    );
+    let payload = "x".repeat(payload_kib * 1024);
+    for i in 0..128 {
+        let KubeObject::ConfigMap(mut cm) = cp.get(&admin, &key).unwrap() else {
+            unreachable!()
+        };
+        cm.data.insert("k".to_owned(), format!("{i}{payload}"));
+        let rv = cm.meta.resource_version;
+        cp.update_cas(&admin, KubeObject::ConfigMap(cm), rv)
+            .unwrap();
+    }
+}
+
+async fn wait_subscribers(rt: &coracle_local::StandaloneRuntime, want: usize, within: Duration) {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let n = rt.cp.lock().unwrap().watch_bus().subscriber_count();
+        if n == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "watch pump still subscribed ({n} != {want}) after {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A client that stops reading (TCP and frame buffers full) cannot block graceful
-/// shutdown: the pump's blocked send is cancelled by the shutdown signal.
+/// shutdown: the pump's *blocked send* is cancelled by the shutdown signal itself —
+/// observed well before the connection force-close grace period (3 s) could kick in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_watch_client_does_not_block_shutdown() {
     let dir = TempDir::new().unwrap();
@@ -1010,7 +1110,8 @@ async fn stalled_watch_client_does_not_block_shutdown() {
         "cm",
     )
     .await;
-    // Open a Watch and never read from it.
+    let baseline = subscribers(&srv);
+    // Open a Watch and never read from it (the receiver stays open throughout).
     let stalled = get(
         &http,
         &format!("{base}{CMS}?watch=true&resourceVersion={}", rv_of(&created)),
@@ -1018,30 +1119,65 @@ async fn stalled_watch_client_does_not_block_shutdown() {
     )
     .await;
     assert_eq!(stalled.status(), 200);
-    // ~64 MiB of frames: far beyond the frame buffer plus any socket buffers.
-    {
-        let mut cp = srv.runtime().cp.lock().unwrap();
-        let admin = coracle_ports::CallerIdentity::ClusterAdmin;
-        let key = coracle_ports::ResourceKey::namespaced(
-            coracle_ports::ResourceKind::ConfigMap,
-            "default",
-            "big",
-        );
-        let payload = "x".repeat(512 * 1024);
-        for i in 0..128 {
-            let KubeObject::ConfigMap(mut cm) = cp.get(&admin, &key).unwrap() else {
-                unreachable!()
-            };
-            cm.data.insert("k".to_owned(), format!("{i}{payload}"));
-            let rv = cm.meta.resource_version;
-            cp.update_cas(&admin, KubeObject::ConfigMap(cm), rv)
-                .unwrap();
-        }
-    }
-    // Let the pump fill every buffer and block in `send`.
+    flood_configmap(&srv, 512);
+    // The pump is alive and blocked in `send` (queue full, client not reading).
     tokio::time::sleep(Duration::from_millis(500)).await;
-    tokio::time::timeout(Duration::from_secs(15), srv.shutdown())
+    assert_eq!(subscribers(&srv), baseline + 1);
+
+    let rt = srv.runtime().clone();
+    let started = tokio::time::Instant::now();
+    let stopping = tokio::spawn(srv.shutdown());
+    // Cancelled by the shutdown signal, not by the 3 s force-close of connections.
+    wait_subscribers(&rt, baseline, Duration::from_millis(1_500)).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(rt);
+    tokio::time::timeout(Duration::from_secs(15), stopping)
         .await
-        .expect("shutdown must not hang on a stalled Watch client");
+        .expect("shutdown must not hang on a stalled Watch client")
+        .unwrap();
     drop(stalled);
+}
+
+/// `timeoutSeconds` also bounds a *blocked* send: a stalled client cannot keep its pump
+/// (and broadcast subscription) alive past the deadline while the server keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_watch_send_is_bounded_by_timeout_seconds() {
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(test_config(dir.path()), &http, true).await;
+    let created = json_of(
+        post(
+            &http,
+            &format!("{base}{CMS}"),
+            ADMIN,
+            &cm_obj("default", "big", &[("k", "")], &[]),
+        )
+        .await,
+        201,
+        "cm",
+    )
+    .await;
+    // Publish first (slow in debug builds), then open the stalled Watch from before the
+    // flood: the history replay (~26 MiB, within the retained-bytes bound) immediately
+    // fills every buffer, so the short deadline is reached while `send` is blocked.
+    flood_configmap(&srv, 200);
+    let baseline = subscribers(&srv);
+    let stalled = get(
+        &http,
+        &format!(
+            "{base}{CMS}?watch=true&timeoutSeconds=3&resourceVersion={}",
+            rv_of(&created)
+        ),
+        ADMIN,
+    )
+    .await;
+    assert_eq!(stalled.status(), 200);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(subscribers(&srv), baseline + 1, "pump blocked in send");
+    // No shutdown: only the deadline can release it.
+    let rt = srv.runtime().clone();
+    wait_subscribers(&rt, baseline, Duration::from_secs(8)).await;
+    drop(rt);
+    drop(stalled);
+    srv.shutdown().await;
 }
