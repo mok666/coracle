@@ -17,6 +17,8 @@ use coracle_ports::{
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
+pub mod parent;
+
 /// Stable ABI version exposed to both `workerd` and `wasmtime` hosts.
 pub const CORACLE_WASM_ABI_VERSION: u32 = 1;
 
@@ -255,6 +257,28 @@ pub extern "C" fn coracle_facet_read_chunk(offset: u32) -> u64 {
     let take = slice.len().min(8);
     buf[..take].copy_from_slice(&slice[..take]);
     u64::from_le_bytes(buf)
+}
+
+static PARENT_SLOT: Mutex<parent::ParentSlot> = Mutex::new(parent::ParentSlot::new());
+
+/// Wasm export (Adapter 1 Cluster DO): evaluates the staged JSON
+/// `parent::ParentCommand` in the Parent Supervisor runtime, stages the JSON
+/// `parent::ParentResponse`, and returns its byte length. Uses the same chunked mailbox
+/// as `coracle_facet_eval` (zero raw pointer dereferences).
+#[allow(unsafe_code)] // `#[no_mangle]` Wasm export symbol only.
+#[no_mangle]
+pub extern "C" fn coracle_parent_eval() -> u32 {
+    let Ok(mut mailbox) = GUEST_MAILBOX.lock() else {
+        return 0;
+    };
+    let Ok(mut slot) = PARENT_SLOT.lock() else {
+        return 0;
+    };
+    let resp = slot.eval_json(&mailbox.input);
+    mailbox.output = serde_json::to_vec(&resp).unwrap_or_else(|_| {
+        br#"{"status":"error","status_code":500,"message":"serialization failed"}"#.to_vec()
+    });
+    u32::try_from(mailbox.output.len()).unwrap_or(0)
 }
 
 /// JSON command envelope processed identically by Cloudflare `workerd` and Standalone `wasmtime`.

@@ -1080,7 +1080,59 @@ pub struct WatchStream {
     cursor: ResourceVersion,
 }
 
+/// Serializable form of a [`WatchStream`], kept by an adapter whose process may be
+/// evicted while the stream's connection survives (Adapter 1 WebSocket Hibernation).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WatchStreamSpec {
+    pub caller: CallerIdentity,
+    pub kind: ResourceKind,
+    pub namespace: Option<String>,
+    pub field_selector: Option<String>,
+    pub label_selector: Option<String>,
+    pub allow_bookmarks: bool,
+    pub cursor: ResourceVersion,
+}
+
 impl WatchStream {
+    /// The stream's serializable state.
+    #[must_use]
+    pub fn spec(&self) -> WatchStreamSpec {
+        WatchStreamSpec {
+            caller: self.caller.clone(),
+            kind: self.def.kind,
+            namespace: self.namespace.clone(),
+            field_selector: self.field_selector.clone(),
+            label_selector: self.label_selector.clone(),
+            allow_bookmarks: self.allow_bookmarks,
+            cursor: self.cursor,
+        }
+    }
+
+    /// Rebuilds a stream from its serialized state (selectors are parsed again).
+    pub fn from_spec(spec: WatchStreamSpec) -> Result<Self, HttpError> {
+        let field_sel = spec
+            .field_selector
+            .as_deref()
+            .map(FieldSelector::parse)
+            .transpose()?;
+        let label_sel = spec
+            .label_selector
+            .as_deref()
+            .map(LabelSelector::parse)
+            .transpose()?;
+        Ok(Self {
+            caller: spec.caller,
+            def: crate::wire::resource_def(spec.kind),
+            namespace: spec.namespace,
+            field_selector: spec.field_selector,
+            label_selector: spec.label_selector,
+            field_sel,
+            label_sel,
+            allow_bookmarks: spec.allow_bookmarks,
+            cursor: spec.cursor,
+        })
+    }
+
     /// Whether the client asked for periodic `BOOKMARK` frames.
     #[must_use]
     pub const fn allow_bookmarks(&self) -> bool {
