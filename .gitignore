@@ -1,0 +1,54 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / TypeScript / Cloudflare Workers
+node_modules/
+.wrangler/
+.dev.vars
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Local SQLite and runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# TLA+ / TLC model checker artifacts
+spec/tla/states/
+**/states/
+*.old
+*.tla.bak
+MC.tla
+MC.cfg
+
+# Kani / formal verification caches
+.kani/
+/kani-target/
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+kubeconfig*
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
