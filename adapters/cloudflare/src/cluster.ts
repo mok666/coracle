@@ -1,0 +1,735 @@
+// Parent Supervisor: the Cluster Durable Object.
+//
+// A thin shell around the coracle-wasm Parent Supervisor runtime. Kubernetes semantics
+// (routing, authentication, NodeRestriction/RBAC, CAS, Watch causality, Finalizers,
+// Lease expiry, scheduling, intents) all run inside the wasm binary; this class only
+//
+// 1. feeds requests and the clock into the runtime,
+// 2. commits the returned effects to the Cluster SQLite and the durable facet outbox in
+//    one `transactionSync` before answering (P1, P3),
+// 3. delivers the outbox to the `ctx.facets` Child Facets in order, retrying with
+//    backoff from an on-demand `alarm()` (P3),
+// 4. streams Watch frames over chunked HTTP or hibernatable WebSockets (P2), and
+// 5. arms exactly one `alarm()` at the earliest indexed deadline, or none at all
+//    (dead-man switch for Node Leases; no empty re-arming).
+
+import { DurableObject } from "cloudflare:workers";
+import wasmModule from "../build/coracle_wasm.wasm";
+import type { FacetRowOp, FacetStats, NamespaceFacet } from "./facet";
+import { byteStringToBytes, toBase64, WasmGuest } from "./guest";
+import type {
+  Effects,
+  FacetOp,
+  HttpOutcome,
+  ParentCommand,
+  StreamFrames,
+  WatchStreamSpec,
+} from "./protocol";
+import {
+  applyEffects,
+  backoff,
+  deferPendingIntents,
+  migrate,
+  nextDeadline,
+  readSnapshot,
+} from "./store";
+
+const DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024;
+const BOOKMARK_INTERVAL_MS = 30_000;
+/** Frames a chunked Watch client may leave unread before it is disconnected. */
+const MAX_UNREAD_FRAMES = 1024;
+const OUTBOX_BATCH = 64;
+const encoder = new TextEncoder();
+
+/** Hibernatable WebSocket Watch attachment (survives DO eviction). */
+interface WsAttachment {
+  stream: number;
+  spec: WatchStreamSpec;
+  /** Absolute `timeoutSeconds` deadline (epoch ms), if any. */
+  deadline: number | null;
+}
+
+type Stream =
+  | {
+      kind: "chunked";
+      writer: WritableStreamDefaultWriter<Uint8Array>;
+      timers: ReturnType<typeof setTimeout>[];
+      intervals: ReturnType<typeof setInterval>[];
+    }
+  | { kind: "ws"; ws: WebSocket };
+
+class ShellError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function statusBody(code: number, reason: string, message: string): Response {
+  return Response.json(
+    { kind: "Status", apiVersion: "v1", metadata: {}, status: "Failure", message, reason, code },
+    { status: code },
+  );
+}
+
+/** Constant-time string comparison for the admin token. */
+function safeEqual(a: string, b: string): boolean {
+  const x = encoder.encode(a);
+  const y = encoder.encode(b);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export function adminAuthorized(env: Cloudflare.Env, request: Request): boolean {
+  const configured = env.CORACLE_ADMIN_TOKEN;
+  const presented = request.headers.get("x-coracle-admin");
+  return Boolean(configured && presented !== null && safeEqual(configured, presented));
+}
+
+export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
+  private readonly sql: SqlStorage;
+  private guest: WasmGuest | null = null;
+  private readonly streams = new Map<number, Stream>();
+  private readonly deadlines = new Map<number, number>();
+  private nextStream = 1;
+  private readonly deliveries = new Map<string, Promise<void>>();
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    migrate(this.sql);
+  }
+
+  // -------------------------------------------------------------------------
+  // Configuration (test hooks live in the DO's own KV)
+  // -------------------------------------------------------------------------
+
+  private controllers(): "auto" | "manual" {
+    const mode = this.ctx.storage.kv.get<string>("controllers") ?? this.env.CORACLE_CONTROLLERS;
+    return mode === "manual" ? "manual" : "auto";
+  }
+
+  /** Wall clock, or the deterministic test clock once one is configured. */
+  private now(): number {
+    return this.ctx.storage.kv.get<number>("manual_clock_ms") ?? Date.now();
+  }
+
+  // -------------------------------------------------------------------------
+  // Runtime lifecycle
+  // -------------------------------------------------------------------------
+
+  private facet(ns: string): Fetcher<NamespaceFacet> {
+    return this.ctx.facets.get<NamespaceFacet>(`ns-${ns}`, () => ({
+      class: this.ctx.exports.NamespaceFacet,
+    }));
+  }
+
+  /** Returns the live runtime, rebuilding it from the durable stores when needed. */
+  private async runtime(): Promise<WasmGuest> {
+    if (this.guest) {
+      return this.guest;
+    }
+    return this.ctx.blockConcurrencyWhile(async () => this.guest ?? (await this.rehydrate()));
+  }
+
+  private async rehydrate(): Promise<WasmGuest> {
+    const snap = readSnapshot(this.sql);
+    const facets = [];
+    for (const f of snap.facets) {
+      facets.push({ ...f, objects: await this.facet(f.ns).dump() });
+    }
+    // Hibernated WebSocket Watches resume only if they had seen every committed event;
+    // otherwise the client must re-list (410), exactly like a pre-restart cursor.
+    const restored: { stream: number; spec: WatchStreamSpec }[] = [];
+    for (const ws of this.ctx.getWebSockets("watch")) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att) {
+        continue;
+      }
+      if (att.spec.cursor < snap.rv) {
+        this.sendGone(ws, att.spec.cursor, snap.rv);
+        continue;
+      }
+      restored.push({ stream: att.stream, spec: att.spec });
+      this.streams.set(att.stream, { kind: "ws", ws });
+      if (att.deadline !== null) {
+        this.deadlines.set(att.stream, att.deadline);
+      }
+      this.nextStream = Math.max(this.nextStream, att.stream + 1);
+    }
+    let roleBindings: unknown[] = [];
+    if (this.env.CORACLE_ROLE_BINDINGS) {
+      roleBindings = JSON.parse(this.env.CORACLE_ROLE_BINDINGS) as unknown[];
+    }
+    const guest = new WasmGuest(wasmModule);
+    const resp = guest.parent({
+      op: "init",
+      now_ms: this.now(),
+      tokens_csv: this.env.CORACLE_TOKENS ?? "",
+      role_bindings: roleBindings,
+      rv: snap.rv,
+      cluster_objects: snap.clusterObjects,
+      supervisor_state: snap.supervisorState,
+      facets,
+      pending_facet_ops: snap.pendingFacetOps,
+      streams: restored,
+    });
+    if (resp.status === "error") {
+      throw new ShellError(500, `parent runtime failed to start: ${resp.message}`);
+    }
+    this.guest = guest;
+    this.commit(resp.effects);
+    return guest;
+  }
+
+  /** Drops the runtime (a wasm trap, or a failed commit left memory ahead of disk). */
+  private discardRuntime(): void {
+    this.guest = null;
+    for (const [id, s] of this.streams) {
+      if (s.kind === "chunked") {
+        this.closeStream(id);
+      }
+    }
+  }
+
+  /** Runs one command and commits its effects before returning. */
+  private async exec(cmd: ParentCommand): Promise<{ http: HttpOutcome | null; frame: unknown }> {
+    const guest = await this.runtime();
+    let resp: ReturnType<WasmGuest["parent"]>;
+    try {
+      resp = guest.parent(cmd);
+    } catch (e) {
+      this.discardRuntime();
+      throw new ShellError(500, `parent runtime trapped: ${String(e)}`);
+    }
+    if (resp.status === "error") {
+      throw new ShellError(resp.status_code, resp.message);
+    }
+    this.commit(resp.effects);
+    return { http: resp.http, frame: resp.frame };
+  }
+
+  private lastEffects: Effects | null = null;
+
+  private commit(fx: Effects): void {
+    const now = this.now();
+    try {
+      this.ctx.storage.transactionSync(() => applyEffects(this.sql, fx, now));
+    } catch (e) {
+      this.discardRuntime();
+      throw new ShellError(500, `failed to persist effects: ${String(e)}`);
+    }
+    this.lastEffects = fx;
+    this.fanOut(fx.frames);
+    for (const ns of new Set(fx.facet_ops.map((op) => op.ns))) {
+      void this.deliver(ns);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Outbox delivery to the Child Facets (P3)
+  // -------------------------------------------------------------------------
+
+  /** Serializes deliveries per facet, so operations reach each facet in commit order. */
+  private deliver(ns: string): Promise<void> {
+    const prev = this.deliveries.get(ns) ?? Promise.resolve();
+    const next = prev.then(() => this.deliverNow(ns)).catch(() => undefined);
+    this.deliveries.set(ns, next);
+    return next;
+  }
+
+  private async deliverNow(ns: string): Promise<void> {
+    for (;;) {
+      const rows = this.sql
+        .exec<{ seq: number; op: string }>(
+          "SELECT seq, op FROM outbox WHERE ns = ? ORDER BY seq LIMIT ?",
+          ns,
+          OUTBOX_BATCH,
+        )
+        .toArray();
+      if (rows.length === 0) {
+        return;
+      }
+      let i = 0;
+      while (i < rows.length) {
+        const first = rows[i];
+        if (!first) {
+          break;
+        }
+        const op = JSON.parse(first.op) as FacetOp;
+        let lastSeq = first.seq;
+        try {
+          if (op.op === "put" || op.op === "delete") {
+            const batch: FacetRowOp[] = [];
+            while (i < rows.length) {
+              const r = rows[i];
+              if (!r) {
+                break;
+              }
+              const o = JSON.parse(r.op) as FacetOp;
+              if (o.op === "put") {
+                batch.push({ op: "put", row: o.row });
+              } else if (o.op === "delete") {
+                batch.push({ op: "delete", key: o.key });
+              } else {
+                break;
+              }
+              lastSeq = r.seq;
+              i++;
+            }
+            await this.facet(ns).apply(batch);
+          } else {
+            await this.applyLifecycle(op);
+            i++;
+          }
+        } catch {
+          const attempts =
+            this.sql
+              .exec<{ a: number | null }>("SELECT MAX(attempts) AS a FROM outbox WHERE ns = ?", ns)
+              .one().a ?? 0;
+          this.sql.exec(
+            "UPDATE outbox SET attempts = ?, next_attempt_at = ? WHERE ns = ?",
+            attempts + 1,
+            this.now() + backoff(attempts + 1),
+            ns,
+          );
+          await this.rearm();
+          return;
+        }
+        this.sql.exec("DELETE FROM outbox WHERE ns = ? AND seq <= ?", ns, lastSeq);
+      }
+    }
+  }
+
+  private async applyLifecycle(op: FacetOp): Promise<void> {
+    const name = `ns-${op.ns}`;
+    switch (op.op) {
+      case "ensure":
+      case "recover":
+        await this.facet(op.ns).ensure();
+        return;
+      case "abort":
+        // Discards the facet's memory (and wasm instance); its SQLite is preserved.
+        this.ctx.facets.abort(name, new Error("coracle: facet abort()"));
+        return;
+      case "drop":
+        this.ctx.facets.delete(name);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** Delivers every facet's due (or, with `force`, every) outbox entry. */
+  private async deliverAll(force: boolean): Promise<void> {
+    const due = this.sql
+      .exec<{ ns: string }>(
+        force
+          ? "SELECT DISTINCT ns FROM outbox"
+          : "SELECT DISTINCT ns FROM outbox WHERE next_attempt_at <= ?",
+        ...(force ? [] : [this.now()]),
+      )
+      .toArray();
+    if (force) {
+      this.sql.exec("UPDATE outbox SET next_attempt_at = ?", this.now());
+    }
+    await Promise.all(due.map((r) => this.deliver(r.ns)));
+  }
+
+  // -------------------------------------------------------------------------
+  // Controllers and the on-demand alarm
+  // -------------------------------------------------------------------------
+
+  /** Facet intent replay, Lease expiry -> NotReady, single-bind scheduling. */
+  private async tick(): Promise<number> {
+    await this.exec({ op: "tick", now_ms: this.now() });
+    const pending = this.lastEffects?.pending_intents ?? 0;
+    if (pending > 0) {
+      deferPendingIntents(this.sql, this.now());
+    }
+    return pending;
+  }
+
+  /**
+   * Arms exactly one alarm at the earliest deadline, or none (never an empty alarm).
+   * Deadlines are in the runtime clock; the alarm is scheduled the same distance ahead
+   * on the wall clock, so a deterministic test clock never fires stale alarms.
+   */
+  private async rearm(): Promise<void> {
+    const now = this.now();
+    const candidates: number[] = [];
+    if (this.controllers() === "auto") {
+      const t = nextDeadline(this.sql, now);
+      if (t !== null) {
+        candidates.push(t);
+      }
+    } else {
+      // Manual controllers: only undelivered outbox entries are retried automatically.
+      const t = this.sql
+        .exec<{ t: number | null }>("SELECT MIN(next_attempt_at) AS t FROM outbox")
+        .one().t;
+      if (t !== null) {
+        candidates.push(t);
+      }
+    }
+    for (const d of this.deadlines.values()) {
+      candidates.push(d);
+    }
+    const current = await this.ctx.storage.getAlarm();
+    if (candidates.length === 0) {
+      if (current !== null) {
+        await this.ctx.storage.deleteAlarm();
+      }
+      return;
+    }
+    const wall = Date.now() + Math.max(0, Math.min(...candidates) - now);
+    if (current !== wall) {
+      await this.ctx.storage.setAlarm(wall);
+    }
+  }
+
+  override async alarm(): Promise<void> {
+    await this.runtime();
+    if (this.controllers() === "auto") {
+      await this.tick();
+    }
+    const now = this.now();
+    for (const [id, deadline] of this.deadlines) {
+      if (deadline <= now) {
+        this.closeStream(id);
+      }
+    }
+    await this.deliverAll(false);
+    await this.rearm();
+  }
+
+  // -------------------------------------------------------------------------
+  // Watch streams
+  // -------------------------------------------------------------------------
+
+  private sendGone(ws: WebSocket, requested: number, current: number): void {
+    try {
+      ws.send(
+        JSON.stringify({
+          type: "ERROR",
+          object: {
+            kind: "Status",
+            apiVersion: "v1",
+            metadata: {},
+            status: "Failure",
+            message: `too old resource version: ${requested} (${current})`,
+            reason: "Expired",
+            code: 410,
+          },
+        }),
+      );
+      ws.close(1000, "expired");
+    } catch {
+      // Already closed.
+    }
+  }
+
+  private fanOut(all: StreamFrames[]): void {
+    for (const sf of all) {
+      const s = this.streams.get(sf.stream);
+      if (!s) {
+        continue;
+      }
+      for (const frame of sf.frames) {
+        this.send(sf.stream, frame);
+      }
+      if (s.kind === "ws") {
+        const att = s.ws.deserializeAttachment() as WsAttachment | null;
+        if (att) {
+          s.ws.serializeAttachment({ ...att, spec: { ...att.spec, cursor: sf.cursor } });
+        }
+      }
+      if (sf.close) {
+        this.closeStream(sf.stream);
+      }
+    }
+  }
+
+  private send(id: number, frame: unknown): void {
+    const s = this.streams.get(id);
+    if (!s) {
+      return;
+    }
+    const text = JSON.stringify(frame);
+    if (s.kind === "ws") {
+      try {
+        s.ws.send(text);
+      } catch {
+        this.closeStream(id);
+      }
+      return;
+    }
+    const pending = s.writer.desiredSize;
+    if (pending !== null && pending < -MAX_UNREAD_FRAMES) {
+      // A client that stopped reading cannot grow the DO's memory without bound.
+      this.closeStream(id);
+      return;
+    }
+    s.writer.write(encoder.encode(`${text}\n`)).catch(() => this.closeStream(id));
+  }
+
+  private closeStream(id: number): void {
+    const s = this.streams.get(id);
+    if (!s) {
+      return;
+    }
+    this.streams.delete(id);
+    this.deadlines.delete(id);
+    if (s.kind === "chunked") {
+      for (const t of s.timers) {
+        clearTimeout(t);
+      }
+      for (const t of s.intervals) {
+        clearInterval(t);
+      }
+      s.writer.close().catch(() => undefined);
+    } else {
+      try {
+        s.ws.close(1000, "watch closed");
+      } catch {
+        // Already closed.
+      }
+    }
+    if (this.guest) {
+      try {
+        const resp = this.guest.parent({ op: "watch_close", stream: id });
+        if (resp.status === "ok") {
+          this.commit(resp.effects);
+        }
+      } catch {
+        this.discardRuntime();
+      }
+    }
+  }
+
+  private startWatch(
+    request: Request,
+    out: Extract<HttpOutcome, { kind: "watch" }>,
+    now: number,
+  ): Response {
+    const deadline = out.timeout_secs === null ? null : now + out.timeout_secs * 1000;
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      this.ctx.acceptWebSocket(server, ["watch"]);
+      const att: WsAttachment = { stream: out.stream, spec: out.spec, deadline };
+      server.serializeAttachment(att);
+      this.streams.set(out.stream, { kind: "ws", ws: server });
+      if (deadline !== null) {
+        this.deadlines.set(out.stream, deadline);
+      }
+      for (const f of out.initial) {
+        server.send(JSON.stringify(f));
+      }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const stream: Stream = { kind: "chunked", writer, timers: [], intervals: [] };
+    this.streams.set(out.stream, stream);
+    writer.closed.catch(() => this.closeStream(out.stream));
+    for (const f of out.initial) {
+      this.send(out.stream, f);
+    }
+    if (out.timeout_secs !== null) {
+      stream.timers.push(setTimeout(() => this.closeStream(out.stream), out.timeout_secs * 1000));
+    }
+    if (out.allow_bookmarks) {
+      stream.intervals.push(
+        setInterval(() => {
+          const frame = this.guest?.parent({ op: "watch_bookmark", stream: out.stream });
+          if (frame?.status === "ok" && frame.frame !== null) {
+            this.send(out.stream, frame.frame);
+          }
+        }, BOOKMARK_INTERVAL_MS),
+      );
+    }
+    return new Response(readable, { headers: { "content-type": "application/json" } });
+  }
+
+  override async webSocketMessage(): Promise<void> {
+    // Watch is server -> client only; client messages are ignored.
+  }
+
+  override async webSocketClose(ws: WebSocket): Promise<void> {
+    const att = ws.deserializeAttachment() as WsAttachment | null;
+    if (att) {
+      this.closeStream(att.stream);
+    }
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    await this.webSocketClose(ws);
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP
+  // -------------------------------------------------------------------------
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname.startsWith("/_coracle/admin/")) {
+        return await this.admin(request, url);
+      }
+      return await this.api(request, url);
+    } catch (e) {
+      if (e instanceof ShellError) {
+        return statusBody(e.status, e.status === 500 ? "InternalError" : "Invalid", e.message);
+      }
+      return statusBody(500, "InternalError", String(e));
+    }
+  }
+
+  private async api(request: Request, url: URL): Promise<Response> {
+    const maxBody = Number(this.env.CORACLE_MAX_BODY_BYTES ?? DEFAULT_MAX_BODY_BYTES);
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (declared > maxBody) {
+      return statusBody(413, "RequestEntityTooLarge", "request body is too large");
+    }
+    const body = new Uint8Array(await request.arrayBuffer());
+    if (body.length > maxBody) {
+      return statusBody(413, "RequestEntityTooLarge", "request body is too large");
+    }
+    const auth = request.headers.get("authorization");
+    const now = this.now();
+    const stream = this.nextStream++;
+    const { http } = await this.exec({
+      op: "http",
+      now_ms: now,
+      method: request.method.toUpperCase(),
+      path: url.pathname,
+      query: url.search.length > 1 ? url.search.slice(1) : null,
+      authorization_b64: auth === null ? null : toBase64(byteStringToBytes(auth)),
+      content_type: request.headers.get("content-type"),
+      body_b64: toBase64(body),
+      stream,
+    });
+    if (!http) {
+      throw new ShellError(500, "parent runtime returned no HTTP outcome");
+    }
+    const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
+    if (mutating && http.kind === "json" && http.status < 400 && this.controllers() === "auto") {
+      await this.tick();
+    }
+    await Promise.all(this.deliveries.values());
+    await this.rearm();
+    switch (http.kind) {
+      case "json":
+        return new Response(JSON.stringify(http.body), {
+          status: http.status,
+          headers: { "content-type": "application/json" },
+        });
+      case "text":
+        return new Response(http.body, {
+          status: http.status,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      case "watch":
+        return this.startWatch(request, http, now);
+      default:
+        throw new ShellError(500, "unknown HTTP outcome");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Test-only admin API (fault injection, deterministic clock and controllers)
+  // -------------------------------------------------------------------------
+
+  private async admin(request: Request, url: URL): Promise<Response> {
+    if (!adminAuthorized(this.env, request)) {
+      return statusBody(404, "NotFound", "the server could not find the requested resource");
+    }
+    const parts = url.pathname.slice("/_coracle/admin/".length).split("/");
+    const post = request.method === "POST";
+    const [head, ns, action] = parts;
+    if (post && head === "config") {
+      const cfg = (await request.json()) as { controllers?: string; clock_ms?: number };
+      if (cfg.controllers === "auto" || cfg.controllers === "manual") {
+        this.ctx.storage.kv.put("controllers", cfg.controllers);
+      }
+      if (typeof cfg.clock_ms === "number") {
+        this.ctx.storage.kv.put("manual_clock_ms", cfg.clock_ms);
+      }
+      await this.rearm();
+      return Response.json(await this.state());
+    }
+    if (post && head === "clock" && ns === "advance") {
+      const ms = Number(url.searchParams.get("ms") ?? "0");
+      const cur = this.ctx.storage.kv.get<number>("manual_clock_ms");
+      if (cur === undefined || !Number.isSafeInteger(ms) || ms < 0) {
+        return statusBody(400, "BadRequest", "manual clock is not configured");
+      }
+      this.ctx.storage.kv.put("manual_clock_ms", cur + ms);
+      await this.rearm();
+      return Response.json({ now: cur + ms });
+    }
+    if (post && head === "tick") {
+      const pending = await this.tick();
+      await Promise.all(this.deliveries.values());
+      await this.rearm();
+      return Response.json({ pending_intents: pending });
+    }
+    if (post && head === "alarm") {
+      await this.alarm();
+      return Response.json(await this.state());
+    }
+    if (post && head === "flush") {
+      await this.deliverAll(true);
+      await this.rearm();
+      return Response.json(await this.state());
+    }
+    if (post && head === "restart") {
+      this.discardRuntime();
+      return Response.json({ restarted: true });
+    }
+    if (head === "state") {
+      return Response.json(await this.state());
+    }
+    if (head === "facets" && ns && /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(ns)) {
+      if (post && (action === "abort" || action === "recover")) {
+        await this.exec({
+          op: action === "abort" ? "facet_abort" : "facet_recover",
+          now_ms: this.now(),
+          ns,
+        });
+        await Promise.all(this.deliveries.values());
+        await this.rearm();
+        return Response.json(await this.state());
+      }
+      if (!post && action === "stats") {
+        const stats: FacetStats = await this.facet(ns).stats();
+        return Response.json(stats);
+      }
+      if (!post && action === "rows") {
+        return Response.json(await this.facet(ns).dump());
+      }
+    }
+    return statusBody(404, "NotFound", "unknown admin endpoint");
+  }
+
+  private async state(): Promise<Record<string, unknown>> {
+    const one = (q: string) => this.sql.exec<{ n: number }>(q).one().n;
+    return {
+      rv: this.sql.exec<{ value: number }>("SELECT value FROM meta_kv WHERE key = 'rv'").one()
+        .value,
+      outbox: one("SELECT COUNT(*) AS n FROM outbox"),
+      pending_intents: one("SELECT COUNT(*) AS n FROM pending_intents"),
+      facets: this.sql.exec("SELECT ns, alive, abort_count FROM facets ORDER BY ns").toArray(),
+      alarm: await this.ctx.storage.getAlarm(),
+      controllers: this.controllers(),
+      now: this.now(),
+      streams: this.streams.size,
+    };
+  }
+}

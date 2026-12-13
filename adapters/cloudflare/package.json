@@ -1,0 +1,26 @@
+{
+  "name": "@coracle/adapter-cloudflare",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Adapter 1: thin TypeScript shell running the coracle-wasm binary on Cloudflare Workers + Durable Objects + ctx.facets.",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "test": "vitest run --config vitest.config.ts",
+    "test:workers": "vitest run --config vitest.workers.config.ts",
+    "dev:e2e": "wrangler dev --env e2e --ip 127.0.0.1 --port 8787"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@cloudflare/workers-types": "5.20261210.1",
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.173.1"
+  }
+}
