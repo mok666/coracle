@@ -260,6 +260,7 @@ dependencies = [
  "bytes",
  "coracle-core",
  "coracle-ports",
+ "coracle-wasm",
  "futures-util",
  "reqwest",
  "rusqlite",
@@ -1748,6 +1749,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
