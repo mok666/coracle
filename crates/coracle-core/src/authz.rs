@@ -228,6 +228,21 @@ fn authorize_node(
                 })
             }
         }
+        ResourceKind::CsiNode => {
+            // Like Kubernetes' NodeRestriction: a kubelet manages only the CSINode that
+            // carries its own Node's name.
+            let allowed_verb = matches!(
+                req.verb,
+                Verb::Get | Verb::Create | Verb::Update | Verb::Patch
+            );
+            if allowed_verb && req.name.as_deref() == Some(node_name) {
+                Ok(())
+            } else {
+                Err(ApiError::Forbidden {
+                    reason: "NodeRestriction: node may only access its own CSINode".to_owned(),
+                })
+            }
+        }
         ResourceKind::Namespace | ResourceKind::ServiceAccount => Err(ApiError::Forbidden {
             reason: "NodeRestriction: resource access denied".to_owned(),
         }),

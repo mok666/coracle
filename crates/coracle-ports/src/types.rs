@@ -46,13 +46,19 @@ pub enum ResourceKind {
     Secret,
     Service,
     ServiceAccount,
+    /// `storage.k8s.io/v1` CSINode: one per Node, written by that Node's kubelet at
+    /// startup (the kubelet exits if it cannot initialize it).
+    CsiNode,
 }
 
 impl ResourceKind {
     /// Returns `true` for resources owned by the Parent Cluster Supervisor.
     #[must_use]
     pub const fn is_cluster_scoped(self) -> bool {
-        matches!(self, Self::Namespace | Self::Node | Self::Lease)
+        matches!(
+            self,
+            Self::Namespace | Self::Node | Self::Lease | Self::CsiNode
+        )
     }
 }
 
@@ -281,6 +287,15 @@ pub struct Event {
     pub message: String,
 }
 
+/// `storage.k8s.io/v1` CSINode. The spec (`drivers`) is kept verbatim as JSON so it
+/// round-trips losslessly; the control plane only needs its identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsiNode {
+    pub meta: ObjectMeta,
+    #[serde(default)]
+    pub spec_json: String,
+}
+
 /// Unified typed envelope for Kubernetes MVP objects stored across Parent Supervisor & Child Facets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KubeObject {
@@ -293,6 +308,7 @@ pub enum KubeObject {
     Service(Service),
     ServiceAccount(ServiceAccount),
     Event(Event),
+    CsiNode(CsiNode),
 }
 
 impl KubeObject {
@@ -308,6 +324,7 @@ impl KubeObject {
             Self::Service(_) => ResourceKind::Service,
             Self::ServiceAccount(_) => ResourceKind::ServiceAccount,
             Self::Event(_) => ResourceKind::Event,
+            Self::CsiNode(_) => ResourceKind::CsiNode,
         }
     }
 
@@ -323,6 +340,7 @@ impl KubeObject {
             Self::Service(v) => &v.meta,
             Self::ServiceAccount(v) => &v.meta,
             Self::Event(v) => &v.meta,
+            Self::CsiNode(v) => &v.meta,
         }
     }
 
@@ -338,6 +356,7 @@ impl KubeObject {
             Self::Service(v) => &mut v.meta,
             Self::ServiceAccount(v) => &mut v.meta,
             Self::Event(v) => &mut v.meta,
+            Self::CsiNode(v) => &mut v.meta,
         }
     }
 

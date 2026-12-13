@@ -103,4 +103,13 @@ code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" -H "Authorization: 
 api -X POST -H 'Content-Type: application/json' "https://${ADDR}/api/v1/namespaces" \
   -d '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"e2e"}}' >/dev/null
 [ -f "$WORK/data/facets/ns-e2e.sqlite" ] || { echo "ERROR: facets/ns-e2e.sqlite missing"; ls -l "$WORK/data/facets" || true; exit 1; }
+# kubelet は CSINode を初期化できないと約 16 秒で終了する。起動から十分たった今も動いていて、
+# 自分の CSINode を作れていること。
+sleep 20
+sudo kill -0 "$KUBELET_PID" || { echo "ERROR: kubelet exited"; exit 1; }
+api "https://${ADDR}/apis/storage.k8s.io/v1/csinodes/${NODE}" >/dev/null \
+  || { echo "ERROR: CSINode ${NODE} was not created"; exit 1; }
+if sudo grep -q 'Failed to initialize CSINode' "$WORK/kubelet.log"; then
+  echo "ERROR: kubelet could not initialize its CSINode"; exit 1
+fi
 echo "kubelet e2e passed"

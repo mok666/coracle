@@ -62,7 +62,7 @@ pub fn validate_meta(kind: ResourceKind, meta: &ObjectMeta) -> Result<(), ApiErr
     }
 
     match kind {
-        ResourceKind::Namespace | ResourceKind::Node => {
+        ResourceKind::Namespace | ResourceKind::Node | ResourceKind::CsiNode => {
             if meta.namespace.is_some() {
                 return Err(ApiError::Invalid {
                     reason: format!("{kind:?} is cluster-scoped and must not specify namespace"),

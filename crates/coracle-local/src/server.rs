@@ -477,7 +477,9 @@ fn build_router(state: StandaloneRuntime, max_body: usize) -> Router {
         .route(
             "/apis/coordination.k8s.io/v1",
             get(discovery_coordination_v1),
-        );
+        )
+        .route("/apis/storage.k8s.io", get(discovery_storage_group))
+        .route("/apis/storage.k8s.io/v1", get(discovery_storage_v1));
 
     for d in RESOURCES {
         let prefix = api_prefix(d);
@@ -689,15 +691,25 @@ fn resource_list(group_version: &str) -> Value {
     })
 }
 
-fn coordination_group() -> Value {
-    let gv = json!({ "groupVersion": "coordination.k8s.io/v1", "version": "v1" });
+fn api_group(name: &str) -> Value {
+    let gv = json!({ "groupVersion": format!("{name}/v1"), "version": "v1" });
     json!({
         "kind": "APIGroup",
         "apiVersion": "v1",
-        "name": "coordination.k8s.io",
+        "name": name,
         "versions": [gv.clone()],
         "preferredVersion": gv,
     })
+}
+
+fn coordination_group() -> Value {
+    api_group("coordination.k8s.io")
+}
+
+/// `storage.k8s.io` serves only CSINode: a kubelet exits if it cannot initialize its
+/// CSINode at startup.
+fn storage_group() -> Value {
+    api_group("storage.k8s.io")
 }
 
 async fn discovery_version(State(rt): Rt, h: HeaderMap) -> Response {
@@ -733,7 +745,7 @@ async fn discovery_apis(State(rt): Rt, h: HeaderMap) -> Response {
             json!({
                 "kind": "APIGroupList",
                 "apiVersion": "v1",
-                "groups": [coordination_group()],
+                "groups": [coordination_group(), storage_group()],
             }),
         )
     }))
@@ -741,6 +753,14 @@ async fn discovery_apis(State(rt): Rt, h: HeaderMap) -> Response {
 
 async fn discovery_coordination_group(State(rt): Rt, h: HeaderMap) -> Response {
     respond(discovery_guard(&rt, &h).map(|_| (StatusCode::OK, coordination_group())))
+}
+
+async fn discovery_storage_group(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| (StatusCode::OK, storage_group())))
+}
+
+async fn discovery_storage_v1(State(rt): Rt, h: HeaderMap) -> Response {
+    respond(discovery_guard(&rt, &h).map(|_| (StatusCode::OK, resource_list("storage.k8s.io/v1"))))
 }
 
 async fn discovery_coordination_v1(State(rt): Rt, h: HeaderMap) -> Response {
