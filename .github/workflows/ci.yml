@@ -99,6 +99,7 @@ jobs:
   kani:
     name: Kani Bounded Model Checking (P1, P5, P6)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -125,7 +126,7 @@ jobs:
           cargo kani setup
 
       - name: Run all Kani proof harnesses in coracle-core
-        run: cargo kani -p coracle-core
+        run: cargo kani -p coracle-core --default-unwind 36
 
   tla-tlc:
     name: TLA+ TLC Model Checking (P1, P2, P3, P4)

@@ -41,7 +41,8 @@ MC.cfg
 *.key
 *.crt
 *.p12
-kubeconfig*
+*.kubeconfig
+/kubeconfig*
 
 # OS and editor artifacts
 .DS_Store
