@@ -27,7 +27,7 @@ CoracleのPhase 1 MVPでは、VPS上で保守する従来のKubernetesコント�
 |---|---|---|
 | 保守対象 | VMのOS更新、SSH管理、etcdクォーラム保守が必要 | OSとSSH保守が不要。Cloudflare DO/Facets上で管理不要なSQLite永続化 |
 | ワーカー接続 | ノード側ポート公開や制御面への常時VPN構成になりやすい | 実kubeletからのOutbound HTTPS接続のみで完結(`logs`/`exec`のReverse TunnelはPhase 2) |
-| ベンダー中立性 | マネージドk8sはクラウド固有実装へ依存しやすい | Pure Rustコア(`coracle-core`)をCloudflare DO/FacetsとローカルSQLiteの両方で同一実行 |
+| ベンダー中立性 | マネージドk8sはクラウド固有実装へ依存しやすい | 同一の`wasm32`バイナリと`FacetSupervisorPort`隔離モデルをCloudflare DO/FacetsとStandalone(`wasmtime`+独立SQLite)の両方で同一実行 |
 | 品質保証 | 単体テストと運用ノウハウに依存し、境界条件の不具合が残りやすい | TLA+、`stateright`、Kani、`proptest`、実kubelet BDDの5層で不変条件P1〜P7を連続検証 |
 
 ## 未達の項目
@@ -37,7 +37,7 @@ Phase 0の設計と仕様を起点として、未着手の段階PRを以下に�
 | フェーズ | 対象 | 状態 | 次にやること |
 |---|---|---|---|
 | Phase 1a | `coracle-core`と形式検証ゲート | 未着手 | Rustワークスペース作成、Pure Rustコア実装、`stateright`/Kani/`proptest`導通 |
-| Phase 1b | ローカルSQLiteアダプタと実kubelet E2E | 未着手 | `coracle-local`(`tokio`+`axum`+`rusqlite`)実装、実kubeletでScenario 1〜5通過 |
+| Phase 1b | Standalone隔離アダプタと実kubelet E2E | 未着手 | `coracle-local`(`tokio`+`axum`+`wasmtime`+独立SQLite)実装、実kubeletでScenario 1〜5通過 |
 | Phase 1c | Cloudflare DO/Facetsアダプタと等価性検証 | 未着手 | 薄いTS殻とWasmコア連携、`workerd`/実エッジkubelet E2E、Scenario 6通過 |
 | Phase 2 | 運用拡張と`lab v2`ドッグフーディング | 未着手 | Outbound Reverse Tunnel(`logs`/`exec`)、CRD、Deployment/ReplicaSet実装 |
 
@@ -52,7 +52,7 @@ Phase 1 MVPの受け入れ基準を6つのBDDシナリオで固定します。�
 | Scenario 3 | Finalizerと部分障害GC収束 | Pod削除時にDeletionTimestampとFinalizerを処理し、親DOと子Facet間の部分障害や再起動が起きても冪等ReconcileでGC完了へ収束する | P3(DOとFacetの障害収束) |
 | Scenario 4 | NodeRestrictionとRBAC強制 | kubeletが他Nodeのオブジェクトや無関係なPod・Secretへアクセスしたとき、fail-closedで403 Forbiddenを返す | P5(fail-closed認可)、P6(Secret非漏洩) |
 | Scenario 5 | CAS競合とWatch再開 | 古い`resourceVersion`での更新に409 Conflictを返し、Watch再開では欠落や順序逆転を起こさず、保持履歴超過時は410 Goneを返す | P1(RV単調性)、P2(Watch順序と410) |
-| Scenario 6 | 2アダプタ等価性 | 同一のAPI操作列に対して、Cloudflare DO/FacetsアダプタとローカルSQLiteアダプタが同一の状態遷移と不変条件を満たす | P7(I/O非依存と両立) |
+| Scenario 6 | 2アダプタ等価性 | 同一のAPI操作列とFacet障害注入に対して、Cloudflare DO/FacetsアダプタとStandalone隔離アダプタ(`wasmtime`+独立SQLite)が同一の`wasm32`バイナリで同一の状態遷移と不変条件を満たす | P7(I/O非依存と両立) |
 
 ## 不変条件(P1〜P7)と検証スタック
 
@@ -85,15 +85,15 @@ Phase 1で実kubelet 1台を稼働させるため、対象APIを10リソース�
 | Services | `/api/v1/namespaces/{ns}/services` | GET, LIST, WATCH, POST, DELETE | 子Facet(`ns/{ns}`) | kubeletがPod環境変数生成のため参照する最小Service一覧 |
 | ServiceAccounts | `/api/v1/namespaces/{ns}/serviceaccounts` | GET, LIST, POST, DELETE | 子Facet(`ns/{ns}`) | Pod作成時のデフォルトServiceAccount検証 |
 
-## 親DOと子Facetの境界と非アトミック障害収束
+## 親Supervisorと子Facetの境界および非アトミック障害収束
 
-Cloudflareアダプタでは、親Cluster DO(Supervisor)とNamespace単位の子Facet(`ctx.facets`)がそれぞれ独立したSQLiteを保持します。両者のRPCは分散トランザクションではないため、途中でクラッシュや`abort()`による無停止差し替えが発生しても整合状態へ戻る冪等Reconcile設計を採ります。
+Adapter 1(Cloudflare DO/Facets)とAdapter 2(Standalone隔離ランタイム)の両方で、親SupervisorとNamespace単位の子Facetがそれぞれ独立したSQLiteを保持する対称構造を採ります。両者のRPCは分散トランザクションではないため、途中でクラッシュや`abort()`による無停止差し替えが発生しても整合状態へ戻る冪等Reconcile設計を採ります。
 
 ```mermaid
 sequenceDiagram
     participant Client as クライアント / kubelet
-    participant Parent as 親Cluster DO(Supervisor)
-    participant Facet as 子Facet(ns SQLite)
+    participant Parent as 親Supervisor(Cluster DO / Native Rust)
+    participant Facet as 子Facet(ctx.facets / wasmtime + 独立SQLite)
 
     Client->>Parent: DELETE Pod (削除要求)
     Parent->>Parent: グローバルRV採番 + 削除意図をGCキューへ記録
@@ -107,13 +107,23 @@ sequenceDiagram
     Parent->>Parent: GCキューから意図を削除
 ```
 
+両アダプタで同じ隔離境界と`FacetSupervisorPort`契約(`get()`/`abort()`/`delete()`)を維持するため、構成を以下の表で対称化します。
+
+| 要素 | Adapter 1(Cloudflare DO + Facets) | Adapter 2(Standalone隔離ランタイム) |
+|---|---|---|
+| 親Supervisor | 親Cluster DO(Wasmコア + Cluster SQLite) | Pure Rustネイティブ(`tokio`+`axum` + `cluster.sqlite`) |
+| 子Facetの実行隔離 | `ctx.facets`(`workerd`上の独立アイソレート) | `wasmtime`サンドボックス(Facet別Store/Instance、線形メモリ完全分離、fuel CPU上限、OS I/O権限ゼロ) |
+| 子Facetの永続化 | Facet別独立DO SQLite | Facet別独立SQLiteファイル(`facets/<name>.sqlite`) |
+| 実行バイナリ | `coracle-wasm`の`wasm32`バイナリ | Adapter 1と同一の`coracle-wasm` `wasm32`バイナリ |
+| ライフサイクルと障害検証 | `get()`/`abort()`(SQLite保持のまま再起動)/`delete()` | 同一の`get()`/`abort()`/`delete()`と任意タイミングでの決定論的障害注入(P3収束実証) |
+
 非アトミック境界で不変条件P1(RV単調性)とP3(DOとFacetの障害収束)を守るため、次の3つの契約を固定します。
 
 | 契約 | 仕組み | 守る不変条件 |
 |---|---|---|
-| グローバルRVと配置の一元採番 | 親Cluster DOがクラスタ全体の`resourceVersion`採番とスケジューリング判断を担い、子Facetは渡されたRVを単調増加ガード付きで永続化する | P1(RV単調性)、P4(単一バインド) |
-| 変更RPCの冪等化 | 親Cluster DOと子Facet間のすべての変更RPCは`(uid, target_rv, intent)`をキーに冪等化し、再送や重複到着でも同一状態へ収束させる | P3(DOとFacetの障害収束) |
-| `abort()`時のSQLite維持再開 | 子Facetのコード更新時は`abort()`でインメモリ状態だけを破棄して差し替え、SQLite上の永続データと親DO側の未完了Reconcileキューから再開する | P3(DOとFacetの障害収束) |
+| グローバルRVと配置の一元採番 | 親Supervisorがクラスタ全体の`resourceVersion`採番とスケジューリング判断を担い、子Facetは渡されたRVを単調増加ガード付きで永続化する | P1(RV単調性)、P4(単一バインド) |
+| 変更RPCの冪等化 | 親Supervisorと子Facet間のすべての変更RPCは`(uid, target_rv, intent)`をキーに冪等化し、再送や重複到着でも同一状態へ収束させる | P3(DOとFacetの障害収束) |
+| `abort()`時のSQLite維持再開 | 子Facetのコード更新や強制終了時は`abort()`でインメモリ状態だけを破棄して差し替え、独立SQLite上の永続データと親側の未完了Reconcileキューから再開する | P3(DOとFacetの障害収束) |
 
 ## Rustワークスペースとクレート分割案
 
@@ -124,8 +134,8 @@ sequenceDiagram
 | `crates/coracle-ports` | `wasm32` + ネイティブ | 標準ライブラリとシリアライズ型のみ(I/O禁止) | `StateStorePort`、`WatchBusPort`、`AuthnPort`、`ClockPort`、`FacetSupervisorPort`トレイト定義 |
 | `crates/coracle-core` | `wasm32` + ネイティブ | `coracle-ports`のみ依存(`#![forbid(unsafe_code)]`) | `ObjectMeta`/CAS、List/Watch/Bookmark、`NodeRestriction`/RBAC、Lease、最小Scheduler、Finalizer/GC |
 | `crates/coracle-verify` | ネイティブ | `coracle-core`、`stateright`、Kani、`proptest` | 状態空間モデル検査、有界モデル検査ハーネス、PBTスイート |
-| `crates/coracle-local` | ネイティブ | `coracle-core`、`tokio`、`axum`、`rusqlite` | Adapter 2(ローカルSQLiteネイティブサーバー)と障害注入テストランナー |
-| `crates/coracle-wasm` | `wasm32-unknown-unknown` | `coracle-core`、`wasm-bindgen` | Adapter 1向けのWasm ABIブリッジ |
+| `crates/coracle-local` | ネイティブ + `wasmtime` | `coracle-core`、`coracle-wasm`、`tokio`、`axum`、`wasmtime`、`rusqlite` | Adapter 2(親Supervisor + `wasmtime`隔離子Facet + 独立SQLiteファイル + 決定論的障害注入) |
+| `crates/coracle-wasm` | `wasm32-unknown-unknown` | `coracle-core` | Adapter 1(`workerd`)とAdapter 2(`wasmtime`)の両方で同一実行するWasmバイナリ |
 | `adapters/cloudflare` | TypeScript(Workers/DO) | `coracle-wasm`成果物とCloudflareランタイム | 薄いTS殻(HTTP/Watch終端、Access/mTLS、WebSocket Hibernation、親DOと子Facet配線) |
 
 ## 段階PR計画
@@ -135,7 +145,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     P0["Phase 0: 設計・OSS基礎・TLA+"] --> P1a["Phase 1a: coracle-core + stateright/Kani/proptest"]
-    P1a --> P1b["Phase 1b: ローカルSQLite + 実kubelet E2E"]
+    P1a --> P1b["Phase 1b: Standalone Wasmtime隔離 + 実kubelet E2E"]
     P1b --> P1c["Phase 1c: Cloudflare DO/Facets + 等価性E2E"]
     P1c --> P2["Phase 2: Reverse Tunnel・CRD・lab v2"]
 ```
@@ -144,9 +154,9 @@ flowchart LR
 
 | 段階 | 主な成果物 | 通過させる検証ゲート |
 |---|---|---|
-| Phase 1a(Rustコアと形式検証基盤) | `coracle-ports`、`coracle-core`、`coracle-verify`の実装と`wasm32`/ネイティブ両ビルド | `stateright`、Kani、`proptest`でP1〜P7をコア単体検証 |
-| Phase 1b(ローカルSQLiteと実kubelet E2E) | `coracle-local`実装と親DOと子Facet間障害の模擬ランナー | 実kubelet 1台でScenario 1〜5通過(障害注入GC含む) |
-| Phase 1c(Cloudflare DO/Facetsと等価性) | `coracle-wasm`と`adapters/cloudflare`の薄いTS殻実装 | `workerd`および実エッジkubelet E2E、Scenario 6(2アダプタ等価性)通過 |
+| Phase 1a(Rustコアと形式検証基盤) | `coracle-ports`、`coracle-core`、`coracle-verify`、`coracle-wasm`の実装と`wasm32`/ネイティブ両ビルド | `stateright`、Kani、`proptest`でP1〜P7をコア単体検証 |
+| Phase 1b(Standalone隔離アダプタと実kubelet E2E) | `coracle-local`(親Supervisor + `wasmtime`子Facet + `facets/<name>.sqlite` + 決定論的`abort()`障害注入)実装 | 実kubelet 1台でScenario 1〜5通過(任意タイミング障害注入でのP3収束含む) |
+| Phase 1c(Cloudflare DO/Facetsと等価性) | `adapters/cloudflare`の薄いTS殻実装と同一`wasm32`バイナリ配備 | `workerd`および実エッジkubelet E2E、Scenario 6(2アダプタ等価性)通過 |
 | Phase 2(運用拡張とドッグフーディング) | Outbound Reverse Tunnel(`logs`/`exec`/`port-forward`)、CRD、Deployment/ReplicaSet | `lab v2`での継続ドッグフーディングとインバウンドポートゼロ維持 |
 
 ## 詳細チェックリスト
@@ -157,9 +167,9 @@ Phase 0の完了項目とPhase 1以降の未着手項目を一覧にします。
 - [x] Phase 0: アーキテクチャ設計図(`docs/artifact/coracle-architecture.drawio.svg`および2倍スケールPNG)作成
 - [x] Phase 0: 薄い地図Plan(`0001`)および初期ADR(`0001`、`0002`)作成
 - [x] Phase 0: TLA+初期仕様(`spec/tla/CoracleControlPlane.tla`および`.cfg`)作成
-- [ ] Phase 1a: `coracle-ports`・`coracle-core`・`coracle-verify`実装と`wasm32`/ネイティブ両立確認
-- [ ] Phase 1b: `coracle-local`実装と実kubelet E2E(Scenario 1〜5)通過
-- [ ] Phase 1c: `coracle-wasm`・Cloudflare DO/Facetsアダプタ実装とScenario 6通過
+- [ ] Phase 1a: `coracle-ports`・`coracle-core`・`coracle-verify`・`coracle-wasm`実装と`wasm32`/ネイティブ両立確認
+- [ ] Phase 1b: `coracle-local`(親Supervisor + `wasmtime`隔離子Facet + 独立SQLite)実装と実kubelet E2E(Scenario 1〜5)通過
+- [ ] Phase 1c: Cloudflare DO/Facetsアダプタ実装(同一`wasm32`バイナリ)とScenario 6通過
 - [ ] Phase 2: Outbound Reverse Tunnel、CRD、Deployment対応と`lab v2`ドッグフーディング
 
 ## 参考文献

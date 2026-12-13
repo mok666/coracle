@@ -18,7 +18,7 @@ Instead, report vulnerabilities privately through **GitHub Security Advisories**
 
 Please include:
 
-- Affected component or specification (e.g., `coracle-core`, Cloudflare adapter, Local SQLite adapter, TLA+ spec)
+- Affected component or specification (e.g., `coracle-core`, Cloudflare adapter, Standalone Wasmtime adapter, TLA+ spec)
 - Reproduction steps, proof-of-concept, or violated invariant (e.g., P5 `NodeRestriction` bypass, P6 Secret leakage)
 - Potential impact and any suggested mitigation
 

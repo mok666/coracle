@@ -27,13 +27,15 @@ Coracle addresses these challenges with two core principles:
 
 *Editable vector source: [docs/artifact/coracle-architecture.drawio.svg](docs/artifact/coracle-architecture.drawio.svg)*
 
-### Core + Dual-Adapter Design
+### Symmetric Facet-Isolated Dual-Adapter Design
+
+Both adapters execute the **exact same compiled `wasm32` binary**, the **same isolation boundaries**, and the **same `FacetSupervisorPort` lifecycle (`get()` / `abort()` / `delete()`)**:
 
 | Layer | Component | Responsibility |
 | --- | --- | --- |
 | **Functional Core** | `coracle-core` (Pure Rust, Zero I/O) | `ObjectMeta`, strict monotonic `resourceVersion` & CAS (`409`), List/Watch/Bookmark (`410`), fail-closed `NodeRestriction`/RBAC (`403`), Lease liveness, minimal Scheduler, idempotent Finalizer/GC. Compiles to `wasm32-unknown-unknown` and native. |
-| **Adapter 1 (Serverless Edge)** | Cloudflare Workers + Durable Objects + Facets | Thin TypeScript shell handling HTTPS/Watch termination, Cloudflare Access/mTLS, WebSocket Hibernation, and Workflows. A **Parent Cluster DO (Supervisor)** manages global `resourceVersion`, `Nodes`, `Leases`, and `Namespaces`, while colocated **Child Facets (`ctx.facets`)** store namespace-scoped resources in independent SQLite databases with zero-downtime replacement via `abort()`. |
-| **Adapter 2 (Local Native)** | Local SQLite Native Server (`tokio` + `axum` + `rusqlite`) | Runs the exact same Rust core natively against local WAL-mode SQLite. Proves CNCF vendor neutrality and enables fast local real-`kubelet` E2E, deterministic fault injection, and Kubernetes Conformance testing. |
+| **Adapter 1 (Serverless Edge)** | Cloudflare Workers + Durable Objects + Facets | Thin TypeScript shell handling HTTPS/Watch termination, Cloudflare Access/mTLS, WebSocket Hibernation, and Workflows. A **Parent Cluster DO (Supervisor)** manages global `resourceVersion`, `Nodes`, `Leases`, and `Namespaces`, while colocated **Child Facets (`ctx.facets`)** run the `wasm32` core against independent SQLite databases with `get()` / `abort()` (zero-downtime swap preserving SQLite) / `delete()`. |
+| **Adapter 2 (Standalone Isolated Runtime)** | Pure Rust Supervisor (`tokio` + `axum`) + `wasmtime` Child Facets + Per-Facet SQLite | Mirrors Adapter 1 with zero cloud lock-in: a native **Parent Supervisor** manages cluster-scoped SQLite (`cluster.sqlite`), while each **Child Facet** (`ns/default`, `ns/kube-system`, controllers) runs the **exact same `wasm32` binary** inside an isolated `wasmtime` Store/Instance (isolated linear memory, CPU fuel cap, zero OS I/O) backed by its own SQLite file (`facets/<name>.sqlite`). Exposes identical `get()` / `abort()` / `delete()` lifecycle operations plus deterministic fault injection for local real-`kubelet` E2E and Kubernetes Conformance. |
 
 ## Formal Verification & Quality Gate Stack
 
@@ -45,14 +47,14 @@ Coracle enforces seven core invariants (**P1–P7**) across five complementary v
 | **Implementation Model Checking** | `stateright` (Rust) | Exhaustive state-space exploration over `coracle-core` state transitions |
 | **Bounded Model Checking** | Kani (Rust) | **P5** (fail-closed `NodeRestriction`/RBAC), **P6** (panic-freedom, no integer overflow, Secret non-leakage) |
 | **Property-Based Testing** | `proptest` (Rust) | Randomized CAS races, Watch resume/compaction, and **P7** (dual-adapter behavioral equivalence & zero I/O in core) |
-| **Behavior-Driven E2E** | Real `kubelet` BDD (Scenarios 1–6) | Real `kubelet` outbound HTTPS connection, Node registration, Lease heartbeat, Pod scheduling & Running convergence, Finalizer/GC deletion, and DO/Facets <-> Local SQLite parity |
+| **Behavior-Driven E2E** | Real `kubelet` BDD (Scenarios 1–6) | Real `kubelet` outbound HTTPS connection, Node registration, Lease heartbeat, Pod scheduling & Running convergence, Finalizer/GC deletion with deterministic facet `abort()` injection, and DO/Facets <-> Standalone Wasmtime parity |
 
 ## Roadmap
 
 - **Phase 0 (Current)**: OSS/CNCF foundation, architecture diagrams, thin-map Plan (`0001`), initial ADRs (`0001`, `0002`), and TLA+ protocol specification.
-- **Phase 1a**: `coracle-core` pure Rust workspace (`wasm32` + native), `stateright` models, Kani harnesses, and `proptest` invariants.
-- **Phase 1b**: Local SQLite native adapter (`coracle-local`) + real `kubelet` single-node E2E (Scenarios 1–5).
-- **Phase 1c**: Cloudflare Workers + Durable Objects + Facets adapter (`coracle-cf`) + `workerd` & live edge real-`kubelet` E2E + Dual-Adapter equivalence (Scenario 6).
+- **Phase 1a**: `coracle-core` & `coracle-wasm` pure Rust workspace (`wasm32` + native), `stateright` models, Kani harnesses, and `proptest` invariants.
+- **Phase 1b**: Standalone Isolated Runtime adapter (`coracle-local`: native Parent Supervisor + `wasmtime` Child Facets + `facets/<name>.sqlite` + deterministic `abort()` fault injection) + real `kubelet` single-node E2E (Scenarios 1–5).
+- **Phase 1c**: Cloudflare Workers + Durable Objects + Facets adapter (`adapters/cloudflare`) running the exact same `wasm32` binary + `workerd` & live edge real-`kubelet` E2E + Dual-Adapter equivalence (Scenario 6).
 - **Phase 2**: Outbound reverse tunnel for `kubectl logs` / `exec` / `port-forward`, CRDs, Deployment/ReplicaSet controllers, and dogfooding in `lab v2`.
 
 ## Documentation

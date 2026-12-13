@@ -11,10 +11,10 @@ Coracle is a **serverless, formally verified Kubernetes Control Plane** targetin
   - **Zero I/O**: Must NOT depend on Cloudflare SDKs, Tokio runtime, OS filesystem, system clock, or network crates. All side effects cross hexagonal port traits (`StateStorePort`, `WatchBusPort`, `AuthnPort`, `ClockPort`, `FacetSupervisorPort`).
   - **Dual compilation**: Must compile cleanly for both `wasm32-unknown-unknown` and native targets.
   - **Safety**: `#![forbid(unsafe_code)]`, checked arithmetic (no silent integer overflow), panic-free on untrusted input, and zero Secret value leakage in logs, errors, or Watch bookmarks.
-- **Dual-Adapter Parity (CNCF Vendor Neutrality)**:
-  - **Adapter 1 (Cloudflare Workers + Durable Objects + Facets)**: Thin TypeScript shell + Wasm-compiled `coracle-core`. Parent Cluster DO (Supervisor) coordinates global state (`Nodes`, `Leases`, `Namespaces`, global RV); colocated Child Facets (`ctx.facets`) hold namespace-scoped SQLite stores replaceable via `abort()` without data loss.
-  - **Adapter 2 (Local SQLite Native Server)**: Pure Rust (`tokio` + `axum` + `rusqlite`) running the exact same `coracle-core` natively for fast local real-`kubelet` E2E and Kubernetes Conformance.
-  - Never implement Kubernetes domain logic only inside the TypeScript shell or only inside one adapter.
+- **Symmetric Dual-Adapter Parity (CNCF Vendor Neutrality)**:
+  - **Adapter 1 (Cloudflare Workers + Durable Objects + Facets)**: Thin TypeScript shell + Wasm-compiled `coracle-core`. Parent Cluster DO (Supervisor) coordinates global state (`Nodes`, `Leases`, `Namespaces`, global RV); colocated Child Facets (`ctx.facets`) hold namespace-scoped SQLite stores managed via `get()` / `abort()` (zero-downtime replacement preserving SQLite) / `delete()`.
+  - **Adapter 2 (Standalone Isolated Runtime — Native Rust + `wasmtime` + Per-Facet SQLite)**: Mirrors Adapter 1 symmetrically—a native Rust Parent Supervisor (`tokio` + `axum`) manages cluster-scoped SQLite (`cluster.sqlite`), while each Child Facet (`ns/*`, controllers) runs the **exact same `wasm32` binary** inside an isolated `wasmtime` Store/Instance (isolated linear memory, CPU fuel cap, zero OS I/O) backed by an independent SQLite file (`facets/<name>.sqlite`), exposing the identical `FacetSupervisorPort` (`get()` / `abort()` / `delete()`) plus deterministic fault injection.
+  - Never implement Kubernetes domain logic only inside the TypeScript shell or only inside one adapter, and never collapse Adapter 2 back into a single shared SQLite database.
 
 ## 2. Mandatory Workflow
 
@@ -32,7 +32,7 @@ Every change to core protocol or state transitions must keep the 5-layer stack c
 2. **`stateright` (Rust)**: Exhaustive model checking of `coracle-core` transitions.
 3. **Kani (Rust)**: Bounded model checking for **P5** (fail-closed `NodeRestriction`/RBAC) and **P6** (panic-freedom, overflow-freedom, Secret non-leakage).
 4. **`proptest` (Rust)**: Randomized property-based testing of CAS, Watch resume, and **P7** (dual-adapter equivalence).
-5. **BDD E2E (Scenarios 1–6)**: Real `kubelet` outbound HTTPS lifecycle and DO/Facets <-> Local SQLite parity.
+5. **BDD E2E (Scenarios 1–6)**: Real `kubelet` outbound HTTPS lifecycle and DO/Facets <-> Standalone Wasmtime (`wasmtime` + per-facet SQLite) parity.
 
 ## 4. Documentation & Diagram Conventions
 

@@ -27,7 +27,7 @@ Coracle adopts a **5-layer Formal Verification and Quality Gate Stack** mapped e
 | 2. Implementation Model Checking | **`stateright`** (Rust) | Exhaustive state-space exploration directly over `coracle-core` transition functions | **P1, P2, P3, P4** | Required on every core PR |
 | 3. Bounded Model Checking | **Kani** (Rust) | Bit-precise symbolic proofs of panic-freedom, overflow-freedom, fail-closed `NodeRestriction`/RBAC, and Secret non-leakage | **P5, P6** | Required on every core PR (fast harnesses) + nightly deep bounds |
 | 4. Property-Based Testing | **`proptest`** (Rust) | Randomized operation sequences testing CAS conflict handling, Watch resume/410, and dual-adapter state equivalence | **P1, P2, P7** | Required on every PR |
-| 5. Behavior-Driven E2E | **BDD + Real `kubelet`** | End-to-end verification with real `kubelet` over Outbound HTTPS against both Local SQLite and Cloudflare DO/Facets (`workerd`/edge) | **Scenarios 1–6** | Local SQLite on every PR; Cloudflare adapter on adapter/release PRs |
+| 5. Behavior-Driven E2E | **BDD + Real `kubelet`** | End-to-end verification with real `kubelet` over Outbound HTTPS against both Standalone Isolated Runtime (`wasmtime` + per-facet SQLite + deterministic `abort()` fault injection) and Cloudflare DO/Facets (`workerd`/edge) running the same `wasm32` binary | **Scenarios 1–6** | Standalone Wasmtime on every PR; Cloudflare adapter on adapter/release PRs |
 
 ### Invariant Ownership Rules
 

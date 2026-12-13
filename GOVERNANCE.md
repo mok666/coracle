@@ -4,7 +4,7 @@ This document defines the lightweight, open governance model for **Coracle**, st
 
 ## Principles
 
-- **Open and Vendor-Neutral**: Coracle is licensed under Apache-2.0 and must remain runnable without proprietary cloud lock-in via its dual-adapter architecture (Cloudflare DO/Facets and Local SQLite).
+- **Open and Vendor-Neutral**: Coracle is licensed under Apache-2.0 and must remain runnable without proprietary cloud lock-in via its symmetric dual-adapter architecture (Cloudflare DO/Facets and Standalone Isolated Runtime with `wasmtime` + per-facet SQLite).
 - **Meritocratic and Transparent**: Technical decisions are documented publicly in `docs/plans/` and `docs/adr/` and discussed via GitHub Issues and Pull Requests.
 - **Verification-Driven**: Core design decisions prioritize formal verifiability, deterministic testing, and security invariants over ad-hoc shortcuts.
 
