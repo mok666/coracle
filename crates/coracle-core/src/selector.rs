@@ -48,6 +48,16 @@ impl FieldSelector {
             .find(|r| !r.negated && r.field == "spec.nodeName")
             .map(|r| r.value.as_str())
     }
+
+    /// Extracts a positive `metadata.name=<name>` constraint if present. The selector is a
+    /// conjunction, so every object it matches carries exactly this name.
+    #[must_use]
+    pub fn metadata_name(&self) -> Option<&str> {
+        self.requirements
+            .iter()
+            .find(|r| !r.negated && r.field == "metadata.name")
+            .map(|r| r.value.as_str())
+    }
 }
 
 /// Single label selector predicate (`key=val`, `key==val`, or `key!=val`).

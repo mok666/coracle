@@ -87,6 +87,18 @@ fn authorize_node(
             if allowed_verb && req.name.as_deref() == Some(node_name) {
                 return Ok(());
             }
+            // The kubelet's Node informer lists/watches with
+            // `fieldSelector=metadata.name=<self>`: the conjunction can only ever match
+            // its own Node, so it is allowed exactly like a GET of that Node.
+            if matches!(req.verb, Verb::List | Verb::Watch) && req.name.is_none() {
+                if let Some(raw_sel) = req.field_selector.as_deref() {
+                    if let Ok(parsed) = FieldSelector::parse(raw_sel) {
+                        if parsed.metadata_name() == Some(node_name) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             Err(ApiError::Forbidden {
                 reason: "NodeRestriction: node may only access its own Node".to_owned(),
             })

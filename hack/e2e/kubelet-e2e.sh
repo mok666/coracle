@@ -83,9 +83,15 @@ done
 [ -n "$renewed" ] || { echo "ERROR: heartbeat Lease was not renewed"; exit 1; }
 echo "Lease renewed: $renewed"
 
-# 匿名(トークン無し)と未登録トークンは拒否される。
+# kubelet の Node informer(fieldSelector=metadata.name=<self> の LIST/Watch)が
+# NodeRestriction を通っていること。
+if sudo grep -q 'failed to list \*v1.Node' "$WORK/kubelet.log"; then
+  echo "ERROR: kubelet's Node informer was refused"; exit 1
+fi
+
+# 匿名(トークン無し)は認可で 403、未登録トークンは認証で 401。
 code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" "https://${ADDR}/api/v1/nodes")
-[ "$code" = "401" ] || { echo "ERROR: anonymous request returned $code"; exit 1; }
+[ "$code" = "403" ] || { echo "ERROR: anonymous request returned $code"; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA" -H "Authorization: Bearer admin" "https://${ADDR}/api/v1/nodes")
 [ "$code" = "401" ] || { echo "ERROR: unregistered token returned $code"; exit 1; }
 
