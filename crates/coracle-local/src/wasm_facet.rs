@@ -137,6 +137,9 @@ impl WasmFacetInstance {
 struct FacetSlot {
     alive: bool,
     abort_count: u64,
+    /// Guest traps (fuel exhaustion, `unreachable`, ...) after which the poisoned
+    /// Store/Instance was discarded and replaced.
+    trap_count: u64,
     sqlite_path: PathBuf,
     conn: Connection,
     wasm: Option<WasmFacetInstance>,
@@ -280,7 +283,44 @@ impl WasmtimeFacetSupervisor {
     /// Queries volatile per-instance `eval_count` inside the facet's isolated `wasmtime::Store`.
     pub fn facet_eval_count(&mut self, facet: &FacetId) -> Result<u64, ApiError> {
         self.ensure_slot(facet)?;
+        match self.eval_guest(facet, &FacetEvalRequest::Stats)? {
+            FacetEvalResponse::Stats { eval_count, .. } => Ok(eval_count),
+            FacetEvalResponse::Error { error, .. } => Err(error),
+            _ => Err(ApiError::Invalid {
+                reason: "unexpected response for Stats".to_owned(),
+            }),
+        }
+    }
+
+    /// Returns how many guest traps this Child Facet has recovered from.
+    #[must_use]
+    pub fn facet_trap_count(&self, facet: &FacetId) -> u64 {
+        self.slots.get(facet).map_or(0, |s| s.trap_count)
+    }
+
+    /// Runs one request inside the facet's Wasm sandbox.
+    ///
+    /// A guest that traps (fuel exhaustion, `unreachable`, out-of-bounds, ...) may have
+    /// been interrupted while holding guest-internal state such as the `GUEST_MAILBOX`
+    /// mutex, whose guard is never dropped on a trap. Such an instance is never reused:
+    /// it is discarded and replaced by a fresh `Store`/`Instance` of the same module,
+    /// while the facet's independent SQLite store (the durable state) is kept intact.
+    fn eval_guest(
+        &mut self,
+        facet: &FacetId,
+        req: &FacetEvalRequest,
+    ) -> Result<FacetEvalResponse, ApiError> {
         let fuel = self.fuel_limit;
+        self.eval_guest_with_fuel(facet, req, fuel)
+    }
+
+    fn eval_guest_with_fuel(
+        &mut self,
+        facet: &FacetId,
+        req: &FacetEvalRequest,
+        fuel: u64,
+    ) -> Result<FacetEvalResponse, ApiError> {
+        let fresh_fuel = self.fuel_limit;
         let slot = self
             .slots
             .get_mut(facet)
@@ -298,13 +338,46 @@ impl WasmtimeFacetSupervisor {
             .ok_or_else(|| ApiError::FacetUnavailable {
                 facet: facet.clone(),
             })?;
-        match wasm.eval(&FacetEvalRequest::Stats, fuel)? {
-            FacetEvalResponse::Stats { eval_count, .. } => Ok(eval_count),
-            FacetEvalResponse::Error { error, .. } => Err(error),
-            _ => Err(ApiError::Invalid {
-                reason: "unexpected response for Stats".to_owned(),
-            }),
+        match wasm.eval(req, fuel) {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                slot.trap_count = slot.trap_count.saturating_add(1);
+                // Drop the poisoned instance first, then install a fresh one.
+                slot.wasm = None;
+                slot.wasm = Some(WasmFacetInstance::instantiate(
+                    &self.engine,
+                    &self.module,
+                    fresh_fuel,
+                )?);
+                Err(err)
+            }
         }
+    }
+
+    /// Deterministic fault injection: runs a real validation request inside the facet's
+    /// guest with only `fuel` units, so it traps (fuel exhaustion) at an arbitrary point —
+    /// including inside `coracle_facet_eval` while the guest mailbox lock is held. The
+    /// facet must keep serving afterwards (the trapped instance is replaced).
+    pub fn inject_fuel_exhaustion(&mut self, facet: &FacetId, fuel: u64) -> Result<(), ApiError> {
+        self.ensure_slot(facet)?;
+        let ns = match facet {
+            FacetId::Namespace(ns) => ns.clone(),
+            FacetId::Cluster => "default".to_owned(),
+        };
+        let probe = KubeObject::ConfigMap(coracle_ports::ConfigMap {
+            meta: coracle_ports::ObjectMeta::new("fault-probe", Some(ns)),
+            data: (0..64).map(|i| (format!("k{i}"), "v".repeat(64))).collect(),
+        });
+        self.eval_guest_with_fuel(
+            facet,
+            &FacetEvalRequest::ValidateAndCheckCas {
+                object: probe,
+                expected_rv: None,
+                current_rv: None,
+            },
+            fuel,
+        )
+        .map(|_| ())
     }
 
     fn ensure_slot(&mut self, facet: &FacetId) -> Result<(), ApiError> {
@@ -319,6 +392,7 @@ impl WasmtimeFacetSupervisor {
             FacetSlot {
                 alive: true,
                 abort_count: 0,
+                trap_count: 0,
                 sqlite_path,
                 conn,
                 wasm: Some(wasm),
@@ -519,37 +593,25 @@ impl FacetSupervisorPort for WasmtimeFacetSupervisor {
 
     fn facet_put(&mut self, facet: &FacetId, obj: KubeObject) -> Result<(), ApiError> {
         self.ensure_slot(facet)?;
-        let fuel = self.fuel_limit;
+
+        // Execute domain validation inside the isolated Wasmtime sandbox before writing SQLite!
+        let eval_resp = self.eval_guest(
+            facet,
+            &FacetEvalRequest::ValidateAndCheckCas {
+                object: obj.clone(),
+                expected_rv: None,
+                current_rv: None,
+            },
+        )?;
+        if let FacetEvalResponse::Error { error, .. } = eval_resp {
+            return Err(error);
+        }
         let slot = self
             .slots
             .get_mut(facet)
             .ok_or_else(|| ApiError::FacetUnavailable {
                 facet: facet.clone(),
             })?;
-        if !slot.alive {
-            return Err(ApiError::FacetUnavailable {
-                facet: facet.clone(),
-            });
-        }
-
-        // Execute domain validation inside the isolated Wasmtime sandbox before writing SQLite!
-        let wasm = slot
-            .wasm
-            .as_mut()
-            .ok_or_else(|| ApiError::FacetUnavailable {
-                facet: facet.clone(),
-            })?;
-        let eval_resp = wasm.eval(
-            &FacetEvalRequest::ValidateAndCheckCas {
-                object: obj.clone(),
-                expected_rv: None,
-                current_rv: None,
-            },
-            fuel,
-        )?;
-        if let FacetEvalResponse::Error { error, .. } = eval_resp {
-            return Err(error);
-        }
 
         let key = obj.key();
         let ns = key.namespace.as_deref().unwrap_or("");

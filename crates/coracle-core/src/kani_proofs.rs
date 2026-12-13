@@ -11,7 +11,7 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::parse_pair_borrowed;
+use crate::selector::{parse_pair_borrowed, FieldSelector, LabelSelector};
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -135,6 +135,7 @@ fn proof_p5_node_cannot_read_unreferenced_secret() {
             referenced_secrets: vec!["s1".to_owned()],
             referenced_config_maps: Vec::new(),
             containers: vec!["c".to_owned()],
+            wire_spec_json: String::new(),
         },
         phase: PodPhase::Running,
     };
@@ -156,6 +157,30 @@ fn proof_p6_selectors_panic_free() {
     if let Ok(input) = core::str::from_utf8(&bytes) {
         if let Ok((k, _v, _neg)) = parse_pair_borrowed(input) {
             assert!(!k.is_empty());
+        }
+    }
+}
+
+/// P6: The *public* selector parsers (`FieldSelector::parse` / `LabelSelector::parse`) —
+/// the exact entry points reached from untrusted `fieldSelector` / `labelSelector` query
+/// strings — are panic-free across every 3-byte ASCII input (covers separators `,`, `=`,
+/// `==`, `!=`, whitespace trimming, empty clauses and missing operators). Complements the
+/// wider 4-byte `parse_pair_borrowed` harness above.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_p6_public_selector_parsers_panic_free() {
+    let bytes: [u8; 3] = kani::any();
+    kani::assume(bytes[0].is_ascii() && bytes[1].is_ascii() && bytes[2].is_ascii());
+    if let Ok(input) = core::str::from_utf8(&bytes) {
+        if let Ok(fs) = FieldSelector::parse(input) {
+            for r in &fs.requirements {
+                assert!(!r.field.is_empty());
+            }
+        }
+        if let Ok(ls) = LabelSelector::parse(input) {
+            for r in &ls.requirements {
+                assert!(!r.key.is_empty());
+            }
         }
     }
 }

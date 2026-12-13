@@ -13,12 +13,12 @@ pub mod watch;
 mod kani_proofs;
 
 pub use authz::Authorizer;
-pub use control_plane::ControlPlane;
+pub use control_plane::{ControlPlane, DeleteOutcome};
 pub use lease::{compute_lease_expiry, is_lease_valid};
 pub use memory::{
     AdapterProfile, InMemoryStateStore, InMemoryWatchBus, ManualClock, SimulatedFacetSupervisor,
 };
-pub use meta::{check_cas, validate_meta};
+pub use meta::{check_cas, is_dns_label, is_dns_subdomain, validate_meta};
 pub use selector::{FieldRequirement, FieldSelector, LabelRequirement, LabelSelector};
 pub use watch::project_watch_event;
 
@@ -109,6 +109,7 @@ mod tests {
                 referenced_secrets: vec!["other-secret".to_owned()],
                 referenced_config_maps: Vec::new(),
                 containers: vec!["nginx".to_owned()],
+                wire_spec_json: String::new(),
             },
             phase: PodPhase::Running,
         };

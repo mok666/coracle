@@ -27,14 +27,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            RANGE="origin/${{ github.base_ref }}..HEAD"
+            REVS=("origin/${{ github.base_ref }}..HEAD")
           else
-            RANGE="HEAD~1..HEAD"
+            # push: 検査範囲は push 前の先端 (before) から push 後の先端 (sha) まで。
+            # 複数コミットをまとめて push しても途中のコミットを取りこぼさない。
+            BEFORE="${{ github.event.before }}"
+            AFTER="${{ github.sha }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "$ZERO_SHA" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              # ブランチ新規作成 (before がゼロ SHA) や force push で before が履歴に無い場合は、
+              # 既定ブランチ上に無い、到達可能な全コミットを検査する(既定ブランチ自体なら全履歴)。
+              REVS=("$AFTER")
+              if git rev-parse --verify -q "origin/${{ github.event.repository.default_branch }}" >/dev/null \
+                && [ "${{ github.ref_name }}" != "${{ github.event.repository.default_branch }}" ]; then
+                REVS+=("^origin/${{ github.event.repository.default_branch }}")
+              fi
+            else
+              REVS=("${BEFORE}..${AFTER}")
+            fi
           fi
-          echo "Checking DCO across range: $RANGE"
+          echo "Checking DCO across revisions: ${REVS[*]}"
           missing=0
-          for sha in $(git rev-list --no-merges "$RANGE"); do
+          for sha in $(git rev-list --no-merges "${REVS[@]}"); do
             msg=$(git log -1 --format=%B "$sha")
             if ! grep -Eq '^Signed-off-by: .+ <.+@.+>$' <<< "$msg"; then
               echo "ERROR: commit $sha is missing a valid Signed-off-by trailer"

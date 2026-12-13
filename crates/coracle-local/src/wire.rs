@@ -65,6 +65,15 @@ impl HttpError {
     }
 
     #[must_use]
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self {
+            code: 413,
+            reason: "RequestEntityTooLarge",
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
     pub fn unsupported_media_type(message: impl Into<String>) -> Self {
         Self {
             code: 415,
@@ -151,7 +160,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "namespaces",
         api_version: "v1",
         namespaced: false,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::Node,
@@ -175,7 +184,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "configmaps",
         api_version: "v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::Secret,
@@ -183,7 +192,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "secrets",
         api_version: "v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::Service,
@@ -191,7 +200,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "services",
         api_version: "v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::ServiceAccount,
@@ -199,7 +208,7 @@ pub const RESOURCES: &[ResourceDef] = &[
         plural: "serviceaccounts",
         api_version: "v1",
         namespaced: true,
-        verbs: RW,
+        verbs: RWD,
     },
     ResourceDef {
         kind: ResourceKind::Event,
@@ -487,21 +496,36 @@ pub fn encode_object(obj: &KubeObject) -> Value {
             );
         }
         KubeObject::Pod(pod) => {
-            let mut spec = Map::new();
-            if let Some(n) = &pod.spec.node_name {
-                spec.insert("nodeName".into(), json!(n));
+            // Start from the client's full spec (images, commands, ports, probes, ...) so
+            // the Pod round-trips losslessly, then overlay the core-authoritative fields.
+            let mut spec = serde_json::from_str::<Value>(&pod.spec.wire_spec_json)
+                .ok()
+                .and_then(|v| match v {
+                    Value::Object(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            match &pod.spec.node_name {
+                Some(n) => {
+                    spec.insert("nodeName".into(), json!(n));
+                }
+                None => {
+                    spec.remove("nodeName");
+                }
             }
             spec.insert(
                 "serviceAccountName".into(),
                 json!(pod.spec.service_account_name),
             );
-            let containers: Vec<Value> = pod
-                .spec
-                .containers
-                .iter()
-                .map(|c| json!({ "name": c }))
-                .collect();
-            spec.insert("containers".into(), Value::Array(containers));
+            if !spec.contains_key("containers") {
+                let containers: Vec<Value> = pod
+                    .spec
+                    .containers
+                    .iter()
+                    .map(|c| json!({ "name": c }))
+                    .collect();
+                spec.insert("containers".into(), Value::Array(containers));
+            }
             let mut volumes: Vec<Value> = pod
                 .spec
                 .referenced_secrets
@@ -513,7 +537,8 @@ pub fn encode_object(obj: &KubeObject) -> Value {
                     |c| json!({ "name": format!("configmap-{c}"), "configMap": { "name": c } }),
                 ),
             );
-            if !volumes.is_empty() {
+            if !volumes.is_empty() && pod.spec.wire_spec_json.is_empty() {
+                // Legacy objects stored before `wire_spec_json` existed.
                 spec.insert("volumes".into(), Value::Array(volumes));
             }
             out.insert("spec".into(), Value::Object(spec));
@@ -697,6 +722,13 @@ fn decode_pod_spec(spec: Option<&Map<String, Value>>) -> Result<PodSpec, HttpErr
     let Some(spec) = spec else {
         return Ok(out);
     };
+    // Fields the core owns (nodeName is set only by the scheduler's bind) are kept out
+    // of the opaque document so a re-encoded spec compares equal to the stored one.
+    let mut opaque = spec.clone();
+    opaque.remove("nodeName");
+    opaque.remove("serviceAccountName");
+    out.wire_spec_json = serde_json::to_string(&opaque)
+        .map_err(|_| HttpError::bad_request("spec is not serializable"))?;
     out.node_name = opt_str(spec, "nodeName")?
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -986,6 +1018,7 @@ mod tests {
                     referenced_secrets: vec!["s1".to_owned()],
                     referenced_config_maps: vec!["c1".to_owned()],
                     containers: vec!["main".to_owned()],
+                    wire_spec_json: String::new(),
                 },
                 phase: PodPhase::Running,
             }),
@@ -1015,9 +1048,67 @@ mod tests {
         for obj in objs {
             let wire = encode_object(&obj);
             assert!(wire["metadata"]["resourceVersion"].is_string());
-            let back = decode_object(obj.kind(), &wire).unwrap();
+            let mut back = decode_object(obj.kind(), &wire).unwrap();
+            if let (KubeObject::Pod(b), KubeObject::Pod(o)) = (&mut back, &obj) {
+                // A legacy Pod (no stored wire spec) gains one on its first decode; the
+                // typed model is otherwise identical and later round-trips are exact.
+                assert!(!b.spec.wire_spec_json.is_empty());
+                let again = decode_object(
+                    ResourceKind::Pod,
+                    &encode_object(&KubeObject::Pod(b.clone())),
+                )
+                .unwrap();
+                assert_eq!(again, KubeObject::Pod(b.clone()));
+                b.spec.wire_spec_json.clone_from(&o.spec.wire_spec_json);
+            }
             assert_eq!(back, obj);
         }
+    }
+
+    #[test]
+    fn pod_spec_round_trips_losslessly() {
+        let body = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "ns"},
+            "spec": {
+                "nodeName": "n1",
+                "containers": [{
+                    "name": "app", "image": "nginx:1.27", "command": ["nginx", "-g", "daemon off;"],
+                    "ports": [{"containerPort": 80, "protocol": "TCP"}],
+                    "env": [{"name": "K", "valueFrom": {"secretKeyRef": {"name": "s1", "key": "k"}}}],
+                    "resources": {"limits": {"cpu": "100m"}},
+                    "readinessProbe": {"httpGet": {"path": "/", "port": 80}}
+                }],
+                "restartPolicy": "Always",
+                "volumes": [{"name": "cfg", "configMap": {"name": "c1"}}]
+            }
+        });
+        let pod = decode_object(ResourceKind::Pod, &body).unwrap();
+        let p = match &pod {
+            KubeObject::Pod(p) => p.clone(),
+            other => unreachable!("not a pod: {other:?}"),
+        };
+        assert_eq!(p.spec.containers, vec!["app".to_owned()]);
+        assert_eq!(p.spec.referenced_secrets, vec!["s1".to_owned()]);
+        assert_eq!(p.spec.referenced_config_maps, vec!["c1".to_owned()]);
+        let wire = encode_object(&pod);
+        assert_eq!(wire["spec"]["containers"], body["spec"]["containers"]);
+        assert_eq!(wire["spec"]["volumes"], body["spec"]["volumes"]);
+        assert_eq!(wire["spec"]["restartPolicy"], json!("Always"));
+        assert_eq!(wire["spec"]["containers"][0]["image"], json!("nginx:1.27"));
+        // nodeName is core-authoritative: the bind overrides it, unbinding removes it.
+        let mut rebound = p.clone();
+        rebound.spec.node_name = Some("n2".to_owned());
+        assert_eq!(
+            encode_object(&KubeObject::Pod(rebound.clone()))["spec"]["nodeName"],
+            json!("n2")
+        );
+        rebound.spec.node_name = None;
+        assert!(encode_object(&KubeObject::Pod(rebound))["spec"]
+            .get("nodeName")
+            .is_none());
+        // Re-encoding and decoding is a fixed point (no spurious spec changes on PATCH).
+        assert_eq!(decode_object(ResourceKind::Pod, &wire).unwrap(), pod);
     }
 
     #[test]

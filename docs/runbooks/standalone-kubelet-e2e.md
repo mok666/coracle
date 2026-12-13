@@ -56,19 +56,22 @@ flowchart LR
 cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
 
 # 2. 推測できない乱数トークンでトークンファイルを作る
+#    umask 077 を先に設定し、ファイルが作られた瞬間から所有者だけが読める(0600)ようにする。
+#    chmod を後から実行する方式では、作成から chmod までの間に他の利用者が読める窓が残る。
+umask 077
 NODE_TOKEN=$(openssl rand -hex 32)
 ADMIN_TOKEN=$(openssl rand -hex 32)
 cat > tokens.csv <<CSV
 ${ADMIN_TOKEN},admin,1,"system:masters"
 ${NODE_TOKEN},system:node:worker-1,2,"system:nodes"
 CSV
-chmod 600 tokens.csv
 
-# 3. 実 kubelet 用と管理者用の kubeconfig を生成する
+# 3. 実 kubelet 用と管理者用の kubeconfig を生成する(トークンを含むので同じく umask 077 の下で作る)
 cargo run -p coracle-local -- --bind 127.0.0.1:6443 \
   --print-kubeconfig "${NODE_TOKEN}" > kubelet.kubeconfig
 cargo run -p coracle-local -- --bind 127.0.0.1:6443 \
   --print-kubeconfig "${ADMIN_TOKEN}" > admin.kubeconfig
+ls -l tokens.csv kubelet.kubeconfig admin.kubeconfig   # すべて -rw------- であることを確かめる
 
 # 4. Standalone 隔離ランタイムを起動する(実時間の時計と定期コントローラ付き)
 cargo run -p coracle-local -- \

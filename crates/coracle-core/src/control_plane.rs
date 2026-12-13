@@ -12,6 +12,45 @@ use crate::meta::{check_cas, validate_meta};
 use crate::selector::{FieldSelector, LabelSelector};
 use crate::watch::project_watch_event;
 
+/// Namespace holding every Node heartbeat Lease (Parent Supervisor scope).
+const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
+
+/// Server-assigned `metadata.uid`, encoding the RV at which the object was created.
+fn uid_for_rv(rv: ResourceVersion) -> String {
+    format!("uid-{}", rv.value())
+}
+
+/// Creation RV encoded in a server-assigned uid (`None` for foreign/legacy uids).
+fn creation_rv_of_uid(uid: &str) -> Option<u64> {
+    uid.strip_prefix("uid-")?.parse::<u64>().ok()
+}
+
+/// Whether a durable intent recorded for `intent_uid` (at `target_rv`) targets the
+/// object incarnation `actual_uid` (Invariant P3 identity check).
+///
+/// A non-empty intent uid must match exactly. An empty uid is recorded only when the
+/// DELETE was accepted while the Child Facet was unavailable; it then targets the
+/// incarnation that already existed at that time, i.e. one created *before* `target_rv`.
+/// A same-named object re-created afterwards is never touched.
+fn intent_targets(intent_uid: &str, target_rv: ResourceVersion, actual_uid: &str) -> bool {
+    if !intent_uid.is_empty() {
+        return intent_uid == actual_uid;
+    }
+    creation_rv_of_uid(actual_uid).is_some_and(|created| created < target_rv.value())
+}
+
+/// Result of a Kubernetes DELETE request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object was removed (`DELETED` published); carries its final state when known.
+    Deleted(Option<KubeObject>),
+    /// Deletion is in progress: `deletionTimestamp` is set and Finalizers (or a
+    /// cascading Namespace drain) must complete first. Carries the current state.
+    Terminating(KubeObject),
+    /// The durable delete intent was accepted while the Child Facet is restarting.
+    Accepted(ResourceVersion),
+}
+
 /// Result of applying one durable Parent -> Child Facet intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntentOutcome {
@@ -153,6 +192,9 @@ where
         )?;
 
         let key = obj.key();
+        if let Some(ns) = obj.meta().namespace.clone() {
+            self.ensure_namespace_not_terminating(&ns)?;
+        }
         if self.read_object(&key)?.is_some() {
             return Err(ApiError::AlreadyExists {
                 kind,
@@ -161,9 +203,9 @@ where
         }
 
         let rv = self.store.allocate_rv()?;
-        if obj.meta().uid.is_empty() {
-            obj.meta_mut().uid = format!("uid-{}", rv.value());
-        }
+        // `metadata.uid` is always server-assigned and encodes the creation RV, so a
+        // durable intent can tell a re-created object apart from the one it targeted (P3).
+        obj.meta_mut().uid = uid_for_rv(rv);
         obj.meta_mut().resource_version = rv;
 
         self.write_object(&key, obj.clone())?;
@@ -253,25 +295,84 @@ where
         })
     }
 
+    /// Authorizes `verb` (the write the caller is about to perform: `Update` for PUT,
+    /// `Patch` for PATCH, `Delete` for DELETE) on one object and returns its current
+    /// state through an *internal* read.
+    ///
+    /// The returned object is the CAS / patch base for that write, so — exactly like
+    /// kube-apiserver — no additional `get` permission is required (P5 still fails closed:
+    /// the write verb itself must be granted, including `NodeRestriction`).
+    pub fn read_for_write(
+        &self,
+        caller: &CallerIdentity,
+        verb: Verb,
+        key: &ResourceKey,
+        subresource: Option<&str>,
+    ) -> Result<KubeObject, ApiError> {
+        if !matches!(verb, Verb::Update | Verb::Patch | Verb::Delete) {
+            return Err(ApiError::Invalid {
+                reason: "read_for_write requires a write verb".to_owned(),
+            });
+        }
+        self.authorize(
+            caller,
+            AuthzRequest {
+                caller: caller.clone(),
+                verb,
+                resource: key.kind,
+                namespace: key.namespace.clone(),
+                name: Some(key.name.clone()),
+                subresource: subresource.map(str::to_owned),
+                field_selector: None,
+                is_discovery: false,
+            },
+        )?;
+        self.read_object(key)?.ok_or_else(|| ApiError::NotFound {
+            kind: key.kind,
+            name: key.name.clone(),
+        })
+    }
+
     /// Updates an object using strict CAS optimistic locking on `expected_rv` (P1: 409 Conflict).
     pub fn update_cas(
         &mut self,
         caller: &CallerIdentity,
+        obj: KubeObject,
+        expected_rv: ResourceVersion,
+    ) -> Result<KubeObject, ApiError> {
+        self.update_cas_as(caller, Verb::Update, None, obj, expected_rv)
+    }
+
+    /// [`Self::update_cas`] authorized as `verb` (`Update` for PUT, `Patch` for PATCH) on
+    /// the optional `subresource`, so PATCH is governed by `patch` permission alone.
+    ///
+    /// If the object is terminating (`deletionTimestamp` set) and the update removes its
+    /// last Finalizer, the object is garbage collected and `DELETED` is published.
+    pub fn update_cas_as(
+        &mut self,
+        caller: &CallerIdentity,
+        verb: Verb,
+        subresource: Option<&str>,
         mut obj: KubeObject,
         expected_rv: ResourceVersion,
     ) -> Result<KubeObject, ApiError> {
         let kind = obj.kind();
         validate_meta(kind, obj.meta())?;
+        if !matches!(verb, Verb::Update | Verb::Patch) {
+            return Err(ApiError::Invalid {
+                reason: "update_cas_as requires the update or patch verb".to_owned(),
+            });
+        }
 
         self.authorize(
             caller,
             AuthzRequest {
                 caller: caller.clone(),
-                verb: Verb::Update,
+                verb,
                 resource: kind,
                 namespace: obj.meta().namespace.clone(),
                 name: Some(obj.meta().name.clone()),
-                subresource: None,
+                subresource: subresource.map(str::to_owned),
                 field_selector: None,
                 is_discovery: false,
             },
@@ -287,7 +388,26 @@ where
 
         let next_rv = self.store.allocate_rv()?;
         obj.meta_mut().uid = current.meta().uid.clone();
+        obj.meta_mut().deletion_timestamp = current.meta().deletion_timestamp;
         obj.meta_mut().resource_version = next_rv;
+
+        if kind != ResourceKind::Pod
+            && kind != ResourceKind::Namespace
+            && obj.meta().deletion_timestamp.is_some()
+            && obj.meta().finalizers.is_empty()
+        {
+            // Last Finalizer released on a terminating object: garbage collect it now.
+            self.erase_object(&key)?;
+            self.watch_bus.publish(WatchEvent {
+                kind: WatchEventKind::Deleted,
+                resource_version: next_rv,
+                resource_kind: kind,
+                namespace: obj.meta().namespace.clone(),
+                object: Some(obj.clone()),
+                prev_object: Some(current),
+            })?;
+            return Ok(obj);
+        }
 
         self.write_object(&key, obj.clone())?;
         self.watch_bus.publish(WatchEvent {
@@ -311,11 +431,29 @@ where
         phase: PodPhase,
         expected_rv: ResourceVersion,
     ) -> Result<Pod, ApiError> {
+        self.update_pod_status_as(caller, Verb::Patch, namespace, name, phase, expected_rv)
+    }
+
+    /// [`Self::update_pod_status`] authorized as `verb` (`Update` for PUT, `Patch` for PATCH).
+    pub fn update_pod_status_as(
+        &mut self,
+        caller: &CallerIdentity,
+        verb: Verb,
+        namespace: &str,
+        name: &str,
+        phase: PodPhase,
+        expected_rv: ResourceVersion,
+    ) -> Result<Pod, ApiError> {
+        if !matches!(verb, Verb::Update | Verb::Patch) {
+            return Err(ApiError::Invalid {
+                reason: "status updates require the update or patch verb".to_owned(),
+            });
+        }
         self.authorize(
             caller,
             AuthzRequest {
                 caller: caller.clone(),
-                verb: Verb::Patch,
+                verb,
                 resource: ResourceKind::Pod,
                 namespace: Some(namespace.to_owned()),
                 name: Some(name.to_owned()),
@@ -366,11 +504,29 @@ where
         finalizer: &str,
         expected_rv: ResourceVersion,
     ) -> Result<Pod, ApiError> {
+        self.remove_pod_finalizer_as(caller, Verb::Patch, namespace, name, finalizer, expected_rv)
+    }
+
+    /// [`Self::remove_pod_finalizer`] authorized as `verb` (`Update` for PUT, `Patch` for PATCH).
+    pub fn remove_pod_finalizer_as(
+        &mut self,
+        caller: &CallerIdentity,
+        verb: Verb,
+        namespace: &str,
+        name: &str,
+        finalizer: &str,
+        expected_rv: ResourceVersion,
+    ) -> Result<Pod, ApiError> {
+        if !matches!(verb, Verb::Update | Verb::Patch) {
+            return Err(ApiError::Invalid {
+                reason: "finalizer removal requires the update or patch verb".to_owned(),
+            });
+        }
         self.authorize(
             caller,
             AuthzRequest {
                 caller: caller.clone(),
-                verb: Verb::Patch,
+                verb,
                 resource: ResourceKind::Pod,
                 namespace: Some(namespace.to_owned()),
                 name: Some(name.to_owned()),
@@ -463,18 +619,146 @@ where
             Err(e) => return Err(e),
         };
 
-        let target_rv = self.store.allocate_rv()?;
-        let now = self.clock.now_millis();
-        self.enqueue_intent(FacetIntent::MarkDeleting {
-            namespace: namespace.to_owned(),
-            name: name.to_owned(),
-            uid,
-            target_rv,
-            deletion_timestamp: now,
-        })?;
+        // A repeated DELETE of the same Pod incarnation re-uses the queued intent instead
+        // of growing the durable queue (MarkDeleting is retained until physical deletion).
+        let existing = self.intent_queue.iter().find_map(|intent| match intent {
+            FacetIntent::MarkDeleting {
+                namespace: ns,
+                name: n,
+                uid: u,
+                target_rv,
+                ..
+            } if ns == namespace && n == name && *u == uid => Some(*target_rv),
+            _ => None,
+        });
+        let target_rv = if let Some(rv) = existing {
+            rv
+        } else {
+            let target_rv = self.store.allocate_rv()?;
+            let now = self.clock.now_millis();
+            self.enqueue_intent(FacetIntent::MarkDeleting {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                uid,
+                target_rv,
+                deletion_timestamp: now,
+            })?;
+            target_rv
+        };
 
         let _ = self.reconcile_facets();
         Ok(target_rv)
+    }
+
+    /// Kubernetes DELETE for any resource kind, authorized as `delete` (P5).
+    ///
+    /// - `Pod`: durable `MarkDeleting` GC intent (see [`Self::delete_pod`]).
+    /// - `Namespace`: marks it `Terminating` and enqueues a durable `DeleteNamespace`
+    ///   intent that drains the Child Facet and then deletes it (see
+    ///   [`Self::reconcile_facets`]).
+    /// - Everything else: objects with Finalizers only get `deletionTimestamp`
+    ///   (`MODIFIED`); otherwise they are removed and `DELETED` is published.
+    pub fn delete_object(
+        &mut self,
+        caller: &CallerIdentity,
+        key: &ResourceKey,
+    ) -> Result<DeleteOutcome, ApiError> {
+        match key.kind {
+            ResourceKind::Pod => {
+                let namespace = key.namespace.clone().unwrap_or_default();
+                let rv = self.delete_pod(caller, &namespace, &key.name)?;
+                match self.read_object(key) {
+                    Ok(Some(obj)) => Ok(DeleteOutcome::Terminating(obj)),
+                    Ok(None) => Ok(DeleteOutcome::Deleted(None)),
+                    Err(ApiError::FacetUnavailable { .. }) => Ok(DeleteOutcome::Accepted(rv)),
+                    Err(e) => Err(e),
+                }
+            }
+            ResourceKind::Namespace => self.delete_namespace(caller, &key.name),
+            kind => {
+                let current = self.read_for_write(caller, Verb::Delete, key, None)?;
+                let rv = self.store.allocate_rv()?;
+                let mut next = current.clone();
+                next.meta_mut().resource_version = rv;
+                if !current.meta().finalizers.is_empty() {
+                    if current.meta().deletion_timestamp.is_some() {
+                        return Ok(DeleteOutcome::Terminating(current));
+                    }
+                    next.meta_mut().deletion_timestamp = Some(self.clock.now_millis());
+                    self.write_object(key, next.clone())?;
+                    self.watch_bus.publish(WatchEvent {
+                        kind: WatchEventKind::Modified,
+                        resource_version: rv,
+                        resource_kind: kind,
+                        namespace: key.namespace.clone(),
+                        object: Some(next.clone()),
+                        prev_object: Some(current),
+                    })?;
+                    return Ok(DeleteOutcome::Terminating(next));
+                }
+                self.erase_object(key)?;
+                self.watch_bus.publish(WatchEvent {
+                    kind: WatchEventKind::Deleted,
+                    resource_version: rv,
+                    resource_kind: kind,
+                    namespace: key.namespace.clone(),
+                    object: Some(next.clone()),
+                    prev_object: Some(current),
+                })?;
+                Ok(DeleteOutcome::Deleted(Some(next)))
+            }
+        }
+    }
+
+    fn delete_namespace(
+        &mut self,
+        caller: &CallerIdentity,
+        name: &str,
+    ) -> Result<DeleteOutcome, ApiError> {
+        let key = ResourceKey::cluster(ResourceKind::Namespace, name);
+        let current = self.read_for_write(caller, Verb::Delete, &key, None)?;
+        let KubeObject::Namespace(mut ns) = current.clone() else {
+            return Err(ApiError::Invalid {
+                reason: "stored object is not a Namespace".to_owned(),
+            });
+        };
+        if ns.meta.deletion_timestamp.is_none() {
+            let rv = self.store.allocate_rv()?;
+            ns.meta.deletion_timestamp = Some(self.clock.now_millis());
+            ns.meta.resource_version = rv;
+            "Terminating".clone_into(&mut ns.phase);
+            self.store.put(KubeObject::Namespace(ns.clone()))?;
+            self.watch_bus.publish(WatchEvent {
+                kind: WatchEventKind::Modified,
+                resource_version: rv,
+                resource_kind: ResourceKind::Namespace,
+                namespace: None,
+                object: Some(KubeObject::Namespace(ns.clone())),
+                prev_object: Some(current),
+            })?;
+            self.enqueue_intent(FacetIntent::DeleteNamespace {
+                name: name.to_owned(),
+                uid: ns.meta.uid.clone(),
+                target_rv: rv,
+            })?;
+        }
+        let _ = self.reconcile_facets();
+        match self.store.get(&key)? {
+            Some(obj) => Ok(DeleteOutcome::Terminating(obj)),
+            None => Ok(DeleteOutcome::Deleted(Some(KubeObject::Namespace(ns)))),
+        }
+    }
+
+    /// Creating objects inside a `Terminating` Namespace is forbidden (Kubernetes
+    /// `NamespaceLifecycle`), so a cascading delete always drains to empty.
+    fn ensure_namespace_not_terminating(&self, namespace: &str) -> Result<(), ApiError> {
+        let key = ResourceKey::cluster(ResourceKind::Namespace, namespace);
+        match self.store.get(&key)? {
+            Some(obj) if obj.meta().deletion_timestamp.is_some() => Err(ApiError::Forbidden {
+                reason: "namespace is terminating: new objects cannot be created in it".to_owned(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// Renews a Node's heartbeat Lease in `kube-node-lease` (P4, P6 checked expiry).
@@ -505,24 +789,36 @@ where
         let rv = self.store.allocate_rv()?;
         let lease_key = ResourceKey::namespaced(ResourceKind::Lease, "kube-node-lease", node_name);
         let prev_lease = self.store.get(&lease_key)?;
-        let uid = prev_lease
-            .as_ref()
-            .map_or_else(|| format!("uid-{}", rv.value()), |o| o.meta().uid.clone());
         let lease_event_kind = if prev_lease.is_some() {
             WatchEventKind::Modified
         } else {
             WatchEventKind::Added
         };
 
-        let mut meta = ObjectMeta::new(node_name, Some("kube-node-lease".to_owned()));
-        meta.uid = uid;
-        meta.resource_version = rv;
-
-        let lease = Lease {
-            meta,
-            holder_identity: node_name.to_owned(),
-            renew_time_ms: now,
-            lease_duration_ms,
+        // A bare heartbeat only advances renewTime/duration: existing Lease metadata
+        // (labels, annotations, finalizers) and holderIdentity are preserved.
+        let lease = match &prev_lease {
+            Some(KubeObject::Lease(prev)) => {
+                let mut l = prev.clone();
+                l.meta.resource_version = rv;
+                l.renew_time_ms = now;
+                l.lease_duration_ms = lease_duration_ms;
+                if l.holder_identity.is_empty() {
+                    node_name.clone_into(&mut l.holder_identity);
+                }
+                l
+            }
+            _ => {
+                let mut meta = ObjectMeta::new(node_name, Some(NODE_LEASE_NAMESPACE.to_owned()));
+                meta.uid = uid_for_rv(rv);
+                meta.resource_version = rv;
+                Lease {
+                    meta,
+                    holder_identity: node_name.to_owned(),
+                    renew_time_ms: now,
+                    lease_duration_ms,
+                }
+            }
         };
         self.store.put(KubeObject::Lease(lease.clone()))?;
         self.watch_bus.publish(WatchEvent {
@@ -534,7 +830,72 @@ where
             prev_object: prev_lease,
         })?;
 
-        // Mark Node Ready if registered
+        self.mark_node_ready(node_name)?;
+        Ok(lease)
+    }
+
+    /// Kubelet heartbeat PUT/PATCH of its `kube-node-lease` Lease (P4, P6).
+    ///
+    /// Unlike [`Self::renew_lease`] (a bare heartbeat), this keeps the request's Lease
+    /// metadata (labels, annotations, finalizers) and spec (`holderIdentity`,
+    /// `leaseDurationSeconds`) while `renewTime` is always stamped by the server clock
+    /// (a node can never pre-date or post-date its own renewal) and the Node is marked
+    /// `Ready`. Authorized as `verb` (`Update` for PUT, `Patch` for PATCH) under CAS.
+    pub fn update_node_lease(
+        &mut self,
+        caller: &CallerIdentity,
+        verb: Verb,
+        mut lease: Lease,
+        expected_rv: ResourceVersion,
+    ) -> Result<Lease, ApiError> {
+        validate_meta(ResourceKind::Lease, &lease.meta)?;
+        if lease.meta.namespace.as_deref() != Some(NODE_LEASE_NAMESPACE) {
+            return Err(ApiError::Invalid {
+                reason: "update_node_lease only handles kube-node-lease Leases".to_owned(),
+            });
+        }
+        if !matches!(verb, Verb::Update | Verb::Patch) {
+            return Err(ApiError::Invalid {
+                reason: "lease updates require the update or patch verb".to_owned(),
+            });
+        }
+        let key =
+            ResourceKey::namespaced(ResourceKind::Lease, NODE_LEASE_NAMESPACE, &lease.meta.name);
+        let current = self.read_for_write(caller, verb, &key, None)?;
+        let KubeObject::Lease(cur) = &current else {
+            return Err(ApiError::Invalid {
+                reason: "stored object is not a Lease".to_owned(),
+            });
+        };
+        check_cas(expected_rv, cur.meta.resource_version)?;
+        if lease.lease_duration_ms == 0 {
+            lease.lease_duration_ms = cur.lease_duration_ms;
+        }
+        let now = self.clock.now_millis();
+        // Checked overflow guard (P6)
+        let _ = compute_lease_expiry(now, lease.lease_duration_ms)?;
+
+        let rv = self.store.allocate_rv()?;
+        lease.meta.uid.clone_from(&cur.meta.uid);
+        lease.meta.deletion_timestamp = cur.meta.deletion_timestamp;
+        lease.meta.resource_version = rv;
+        lease.renew_time_ms = now;
+        self.store.put(KubeObject::Lease(lease.clone()))?;
+        self.watch_bus.publish(WatchEvent {
+            kind: WatchEventKind::Modified,
+            resource_version: rv,
+            resource_kind: ResourceKind::Lease,
+            namespace: Some(NODE_LEASE_NAMESPACE.to_owned()),
+            object: Some(KubeObject::Lease(lease.clone())),
+            prev_object: Some(current),
+        })?;
+        let node_name = lease.meta.name.clone();
+        self.mark_node_ready(&node_name)?;
+        Ok(lease)
+    }
+
+    /// Marks a registered Node `Ready` after a successful Lease heartbeat.
+    fn mark_node_ready(&mut self, node_name: &str) -> Result<(), ApiError> {
         let node_key = ResourceKey::cluster(ResourceKind::Node, node_name);
         if let Some(KubeObject::Node(mut node)) = self.store.get(&node_key)? {
             if !node.ready {
@@ -557,8 +918,7 @@ where
                 })?;
             }
         }
-
-        Ok(lease)
+        Ok(())
     }
 
     /// Scans registered Nodes and marks any Node with an expired Lease as `NotReady` (P4).
@@ -736,8 +1096,9 @@ where
             FacetIntent::BindPod {
                 namespace,
                 name,
+                uid,
+                target_rv,
                 node_name,
-                ..
             } => {
                 let facet = FacetId::Namespace(namespace.clone());
                 let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
@@ -747,6 +1108,18 @@ where
                     Ok(None) => {
                         self.authoritative_bindings
                             .remove(&(namespace.clone(), name.clone()));
+                        Ok(IntentOutcome::Dropped)
+                    }
+                    Ok(Some(KubeObject::Pod(pod)))
+                        if !intent_targets(uid, *target_rv, &pod.meta.uid) =>
+                    {
+                        // The Pod was deleted and re-created under the same name: this
+                        // bind belonged to the old incarnation. Release its reservation
+                        // so the new (unbound) Pod is scheduled on its own.
+                        if pod.spec.node_name.is_none() {
+                            self.authoritative_bindings
+                                .remove(&(namespace.clone(), name.clone()));
+                        }
                         Ok(IntentOutcome::Dropped)
                     }
                     Ok(Some(KubeObject::Pod(mut pod))) => {
@@ -779,8 +1152,9 @@ where
             FacetIntent::MarkDeleting {
                 namespace,
                 name,
+                uid,
+                target_rv,
                 deletion_timestamp,
-                ..
             } => {
                 let facet = FacetId::Namespace(namespace.clone());
                 let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
@@ -791,6 +1165,12 @@ where
                         self.authoritative_bindings
                             .remove(&(namespace.clone(), name.clone()));
                         Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(KubeObject::Pod(pod)))
+                        if !intent_targets(uid, *target_rv, &pod.meta.uid) =>
+                    {
+                        // Targeted incarnation is already gone; never touch a re-created Pod.
+                        Ok(IntentOutcome::Dropped)
                     }
                     Ok(Some(KubeObject::Pod(mut pod))) => {
                         if pod.meta.deletion_timestamp.is_none() {
@@ -812,14 +1192,22 @@ where
                         if pod.meta.finalizers.is_empty() {
                             // No finalizers left -> physically garbage collect now
                             self.physically_delete_pod(&facet, &key, pod)?;
+                            Ok(IntentOutcome::Applied)
+                        } else {
+                            // P3: the delete stays durably queued until the Pod is
+                            // physically removed, so a crash between the last Finalizer
+                            // removal and `FinalizeDelete` persistence cannot strand it.
+                            Ok(IntentOutcome::Retain)
                         }
-                        Ok(IntentOutcome::Applied)
                     }
                     Ok(Some(_)) => Ok(IntentOutcome::Dropped),
                 }
             }
             FacetIntent::FinalizeDelete {
-                namespace, name, ..
+                namespace,
+                name,
+                uid,
+                target_rv,
             } => {
                 let facet = FacetId::Namespace(namespace.clone());
                 let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
@@ -830,6 +1218,11 @@ where
                         self.authoritative_bindings
                             .remove(&(namespace.clone(), name.clone()));
                         Ok(IntentOutcome::Applied)
+                    }
+                    Ok(Some(KubeObject::Pod(pod)))
+                        if !intent_targets(uid, *target_rv, &pod.meta.uid) =>
+                    {
+                        Ok(IntentOutcome::Dropped)
                     }
                     Ok(Some(KubeObject::Pod(pod))) => {
                         if !pod.meta.finalizers.is_empty() {
@@ -842,6 +1235,140 @@ where
                     Ok(Some(_)) => Ok(IntentOutcome::Dropped),
                 }
             }
+            FacetIntent::DeleteNamespace {
+                name,
+                uid,
+                target_rv,
+            } => self.apply_namespace_delete(name, uid, *target_rv),
+        }
+    }
+
+    /// One idempotent step of a cascading Namespace deletion (P3).
+    ///
+    /// Every non-Pod object of the Child Facet is removed with `DELETED`; Pods are
+    /// marked terminating and removed once their Finalizers are released (until then the
+    /// intent is retained). When the facet is empty its Parent-held Leases are removed,
+    /// the Child Facet and its SQLite store are deleted, and finally the `Namespace`.
+    fn apply_namespace_delete(
+        &mut self,
+        name: &str,
+        uid: &str,
+        target_rv: ResourceVersion,
+    ) -> Result<IntentOutcome, ApiError> {
+        let ns_key = ResourceKey::cluster(ResourceKind::Namespace, name);
+        let Some(ns_obj) = self.store.get(&ns_key)? else {
+            return Ok(IntentOutcome::Dropped);
+        };
+        if !intent_targets(uid, target_rv, &ns_obj.meta().uid) {
+            return Ok(IntentOutcome::Dropped);
+        }
+        let facet = FacetId::Namespace(name.to_owned());
+        let has_facet = self.facets.active_facets().contains(&facet);
+        let mut pods_remaining = false;
+        if has_facet {
+            match self.facets.get(&facet) {
+                Err(ApiError::FacetUnavailable { .. }) => return Ok(IntentOutcome::Retain),
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+            for kind in [
+                ResourceKind::Event,
+                ResourceKind::ConfigMap,
+                ResourceKind::Secret,
+                ResourceKind::Service,
+                ResourceKind::ServiceAccount,
+            ] {
+                for obj in self.facets.facet_list(&facet, kind)? {
+                    let key = obj.key();
+                    let rv = self.store.allocate_rv()?;
+                    let _ = self.facets.facet_delete(&facet, &key)?;
+                    let mut last = obj.clone();
+                    last.meta_mut().resource_version = rv;
+                    self.watch_bus.publish(WatchEvent {
+                        kind: WatchEventKind::Deleted,
+                        resource_version: rv,
+                        resource_kind: kind,
+                        namespace: Some(name.to_owned()),
+                        object: Some(last),
+                        prev_object: Some(obj),
+                    })?;
+                }
+            }
+            let deletion_timestamp = ns_obj
+                .meta()
+                .deletion_timestamp
+                .unwrap_or_else(|| self.clock.now_millis());
+            for obj in self.facets.facet_list(&facet, ResourceKind::Pod)? {
+                let KubeObject::Pod(mut pod) = obj else {
+                    continue;
+                };
+                let key = ResourceKey::namespaced(ResourceKind::Pod, name, &pod.meta.name);
+                if pod.meta.deletion_timestamp.is_none() {
+                    let prev = KubeObject::Pod(pod.clone());
+                    let rv = self.store.allocate_rv()?;
+                    pod.meta.deletion_timestamp = Some(deletion_timestamp);
+                    pod.meta.resource_version = rv;
+                    let wrapped = KubeObject::Pod(pod.clone());
+                    self.facets.facet_put(&facet, wrapped.clone())?;
+                    self.watch_bus.publish(WatchEvent {
+                        kind: WatchEventKind::Modified,
+                        resource_version: rv,
+                        resource_kind: ResourceKind::Pod,
+                        namespace: Some(name.to_owned()),
+                        object: Some(wrapped),
+                        prev_object: Some(prev),
+                    })?;
+                }
+                if pod.meta.finalizers.is_empty() {
+                    self.physically_delete_pod(&facet, &key, pod)?;
+                } else {
+                    pods_remaining = true;
+                }
+            }
+        }
+        if pods_remaining {
+            return Ok(IntentOutcome::Retain);
+        }
+
+        for obj in self.store.list(ResourceKind::Lease, Some(name))? {
+            let key = obj.key();
+            let rv = self.store.allocate_rv()?;
+            let _ = self.store.delete(&key)?;
+            let mut last = obj.clone();
+            last.meta_mut().resource_version = rv;
+            self.watch_bus.publish(WatchEvent {
+                kind: WatchEventKind::Deleted,
+                resource_version: rv,
+                resource_kind: ResourceKind::Lease,
+                namespace: Some(name.to_owned()),
+                object: Some(last),
+                prev_object: Some(obj),
+            })?;
+        }
+        if has_facet {
+            self.facets.delete(&facet)?;
+        }
+        self.authoritative_bindings.retain(|(ns, _), _| ns != name);
+        let rv = self.store.allocate_rv()?;
+        let _ = self.store.delete(&ns_key)?;
+        let mut last = ns_obj.clone();
+        last.meta_mut().resource_version = rv;
+        self.watch_bus.publish(WatchEvent {
+            kind: WatchEventKind::Deleted,
+            resource_version: rv,
+            resource_kind: ResourceKind::Namespace,
+            namespace: None,
+            object: Some(last),
+            prev_object: Some(ns_obj),
+        })?;
+        Ok(IntentOutcome::Applied)
+    }
+
+    /// Removes an object from its owning store (Parent SQLite or Child Facet).
+    fn erase_object(&mut self, key: &ResourceKey) -> Result<(), ApiError> {
+        match key.facet_id() {
+            FacetId::Cluster => self.store.delete(key).map(|_| ()),
+            facet @ FacetId::Namespace(_) => self.facets.facet_delete(&facet, key).map(|_| ()),
         }
     }
 
@@ -964,6 +1491,52 @@ where
         Ok(WatchBatch { events, latest_rv })
     }
 
+    /// Initial state for a Watch that starts "at the most recent" RV (unset or `0`).
+    ///
+    /// Authorized as `watch` on exactly the same scope and selectors as the stream itself
+    /// (no extra `list` permission, as in kube-apiserver where the synthetic `ADDED`
+    /// events are part of the Watch). Returns the matching objects and the RV of the
+    /// snapshot, from which the live stream continues.
+    pub fn watch_snapshot(
+        &self,
+        caller: &CallerIdentity,
+        opts: &WatchOptions,
+    ) -> Result<ObjectList, ApiError> {
+        self.authorize(
+            caller,
+            AuthzRequest {
+                caller: caller.clone(),
+                verb: Verb::Watch,
+                resource: opts.kind,
+                namespace: opts.namespace.clone(),
+                name: None,
+                subresource: None,
+                field_selector: opts.field_selector.clone(),
+                is_discovery: false,
+            },
+        )?;
+        let field_sel = match opts.field_selector.as_deref() {
+            Some(raw) => Some(FieldSelector::parse(raw)?),
+            None => None,
+        };
+        let label_sel = match opts.label_selector.as_deref() {
+            Some(raw) => Some(LabelSelector::parse(raw)?),
+            None => None,
+        };
+        let items = self
+            .read_list(opts.kind, opts.namespace.as_deref())?
+            .into_iter()
+            .filter(|obj| {
+                field_sel.as_ref().is_none_or(|fs| fs.matches(obj))
+                    && label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
+            })
+            .collect();
+        Ok(ObjectList {
+            items,
+            resource_version: self.store.current_rv(),
+        })
+    }
+
     /// Advances the Watch compaction horizon; subsequent resumes before `through_rv` return 410 Gone.
     pub fn compact_watch_history(&mut self, through_rv: ResourceVersion) -> Result<(), ApiError> {
         self.watch_bus.compact_through(through_rv)
@@ -1051,7 +1624,31 @@ where
                 name: n,
                 ..
             } => ns == namespace && n == name,
+            FacetIntent::DeleteNamespace { name: ns, .. } => ns == namespace,
             FacetIntent::BindPod { .. } => false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{creation_rv_of_uid, intent_targets, uid_for_rv};
+    use coracle_ports::ResourceVersion;
+
+    #[test]
+    fn intent_identity_matches_only_the_targeted_incarnation() {
+        let rv = |v| ResourceVersion::new(v);
+        assert_eq!(uid_for_rv(rv(42)), "uid-42");
+        assert_eq!(creation_rv_of_uid("uid-42"), Some(42));
+        assert_eq!(creation_rv_of_uid("foreign"), None);
+        // Known uid: exact match only.
+        assert!(intent_targets("uid-5", rv(9), "uid-5"));
+        assert!(!intent_targets("uid-5", rv(9), "uid-12"));
+        // Unknown uid (delete accepted while the facet was down): only incarnations that
+        // already existed when the intent was recorded.
+        assert!(intent_targets("", rv(9), "uid-5"));
+        assert!(!intent_targets("", rv(9), "uid-9"));
+        assert!(!intent_targets("", rv(9), "uid-12"));
+        assert!(!intent_targets("", rv(9), "foreign"));
     }
 }

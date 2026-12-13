@@ -280,12 +280,26 @@ pub enum GuestCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GuestResponse {
-    Discovery { document: DiscoveryDocument },
-    Object { object: KubeObject },
-    List { list: ObjectList },
-    Deleted { rv: ResourceVersion },
-    Watch { batch: WatchBatch },
-    Error { status_code: u16, error: ApiError },
+    Discovery {
+        document: DiscoveryDocument,
+    },
+    /// Boxed to keep the envelope small; serializes exactly like an inline object.
+    Object {
+        object: Box<KubeObject>,
+    },
+    List {
+        list: ObjectList,
+    },
+    Deleted {
+        rv: ResourceVersion,
+    },
+    Watch {
+        batch: WatchBatch,
+    },
+    Error {
+        status_code: u16,
+        error: ApiError,
+    },
 }
 
 /// Host-agnostic Wasm guest runtime wrapping `coracle-core`.
@@ -320,14 +334,18 @@ impl WasmGuestRuntime {
                 },
             },
             GuestCommand::Create { caller, object } => match self.cp.create(&caller, object) {
-                Ok(object) => GuestResponse::Object { object },
+                Ok(object) => GuestResponse::Object {
+                    object: Box::new(object),
+                },
                 Err(error) => GuestResponse::Error {
                     status_code: error.status_code(),
                     error,
                 },
             },
             GuestCommand::Get { caller, key } => match self.cp.get(&caller, &key) {
-                Ok(object) => GuestResponse::Object { object },
+                Ok(object) => GuestResponse::Object {
+                    object: Box::new(object),
+                },
                 Err(error) => GuestResponse::Error {
                     status_code: error.status_code(),
                     error,
@@ -357,7 +375,9 @@ impl WasmGuestRuntime {
                 object,
                 expected_rv,
             } => match self.cp.update_cas(&caller, object, expected_rv) {
-                Ok(object) => GuestResponse::Object { object },
+                Ok(object) => GuestResponse::Object {
+                    object: Box::new(object),
+                },
                 Err(error) => GuestResponse::Error {
                     status_code: error.status_code(),
                     error,
