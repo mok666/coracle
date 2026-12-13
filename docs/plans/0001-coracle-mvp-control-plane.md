@@ -1,11 +1,14 @@
 ---
 title: Coracle MVPコントロールプレーン 計画書
 status: current
-updated: 2026-12-13
+updated: 2026-12-14
 sources:
   - README.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
   - docs/adr/0002-formal-verification-stack.md
+  - docs/adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md
+  - docs/runbooks/standalone-kubelet-e2e.md
+  - docs/runbooks/cloudflare-do-facets-e2e.md
   - spec/tla/CoracleControlPlane.tla
 ---
 
@@ -32,13 +35,13 @@ CoracleのPhase 1 MVPでは、VPS上で保守する従来のKubernetesコント�
 
 ## 未達の項目
 
-Phase 0の設計と仕様を起点として、未着手の段階PRを以下に整理します。
+Phase 0の設計と仕様を起点として、段階PRの状態を以下に整理します。
 
 | フェーズ | 対象 | 状態 | 次にやること |
 |---|---|---|---|
-| Phase 1a | `coracle-core`と形式検証ゲート | 未着手 | Rustワークスペース作成、Pure Rustコア実装、`stateright`/Kani/`proptest`導通 |
-| Phase 1b | Standalone隔離アダプタと実kubelet E2E | 未着手 | `coracle-local`(`tokio`+`axum`+`wasmtime`+独立SQLite)実装、実kubeletでScenario 1〜5通過 |
-| Phase 1c | Cloudflare DO/Facetsアダプタと等価性検証 | 未着手 | 薄いTS殻とWasmコア連携、`workerd`/実エッジkubelet E2E、Scenario 6通過 |
+| Phase 1a | `coracle-core`と形式検証ゲート | 完了(#2) | なし |
+| Phase 1b | Standalone隔離アダプタと実kubelet E2E | 完了(#3) | なし |
+| Phase 1c | Cloudflare DO/Facetsアダプタと等価性検証 | 実装済み・レビュー中(#5) | `workerd`上のScenario 1〜5・Red Team・Scenario 6はCIで通過。実エッジでの実kubelet E2Eが残る |
 | Phase 2 | 運用拡張と`lab v2`ドッグフーディング | 未着手 | Outbound Reverse Tunnel(`logs`/`exec`)、CRD、Deployment/ReplicaSet実装 |
 
 ## BDDシナリオ(Scenario 1〜6)
@@ -100,7 +103,7 @@ sequenceDiagram
     Parent->>Facet: DeletionTimestamp付与RPC (べき等キー + RV)
     Note over Parent,Facet: ここでRPC失敗またはFacet abort()が発生可能
     Facet-->>Parent: 反映完了または再起動後リトライ応答
-    Parent->>Parent: 定期Reconcileで未完了意図を再送
+    Parent->>Parent: オンデマンドalarm(次の期限に1本)で未完了意図を再送
     Client->>Parent: Finalizer除去PATCH (kubelet停止完了)
     Parent->>Facet: Finalizer除去 + 物理削除(GC)
     Facet-->>Parent: 削除完了 + Watch DELETED発火
@@ -134,9 +137,10 @@ sequenceDiagram
 | `crates/coracle-ports` | `wasm32` + ネイティブ | 標準ライブラリとシリアライズ型のみ(I/O禁止) | `StateStorePort`、`WatchBusPort`、`AuthnPort`、`ClockPort`、`FacetSupervisorPort`トレイト定義 |
 | `crates/coracle-core` | `wasm32` + ネイティブ | `coracle-ports`のみ依存(`#![forbid(unsafe_code)]`) | `ObjectMeta`/CAS、List/Watch/Bookmark、`NodeRestriction`/RBAC、Lease、最小Scheduler、Finalizer/GC |
 | `crates/coracle-verify` | ネイティブ | `coracle-core`、`stateright`、Kani、`proptest` | 状態空間モデル検査、有界モデル検査ハーネス、PBTスイート |
+| `crates/coracle-api` | `wasm32` + ネイティブ | `coracle-core`、`coracle-ports`、シリアライズ型のみ(I/O禁止) | 両アダプタ共通のHTTP境界(ルーティング、Bearer認証、wire、Patch、DeleteOptions、Watchの射影と有界履歴)。[ADR 0003](../adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md) |
 | `crates/coracle-local` | ネイティブ + `wasmtime` | `coracle-core`、`coracle-wasm`、`tokio`、`axum`、`wasmtime`、`rusqlite` | Adapter 2(親Supervisor + `wasmtime`隔離子Facet + 独立SQLiteファイル + 決定論的障害注入) |
-| `crates/coracle-wasm` | `wasm32-unknown-unknown` | `coracle-core` | Adapter 1(`workerd`)とAdapter 2(`wasmtime`)の両方で同一実行するWasmバイナリ |
-| `adapters/cloudflare` | TypeScript(Workers/DO) | `coracle-wasm`成果物とCloudflareランタイム | 薄いTS殻(HTTP/Watch終端、Access/mTLS、WebSocket Hibernation、親DOと子Facet配線) |
+| `crates/coracle-wasm` | `wasm32-unknown-unknown` | `coracle-core`、`coracle-api` | Adapter 1(`workerd`)とAdapter 2(`wasmtime`)の両方で同一実行するWasmバイナリ。子Facetの`coracle_eval`と、親Cluster DOの効果ジャーナルを返す`coracle_parent_eval`を持つ |
+| `adapters/cloudflare` | TypeScript(Workers/DO) | `coracle-wasm`成果物とCloudflareランタイム | 薄いTS殻(HTTP/Watch終端、WebSocket Hibernation、効果のCluster SQLiteへの書き込み、outboxによる子Facetへの配送、オンデマンドalarm)。手順は[手順書](../runbooks/cloudflare-do-facets-e2e.md) |
 
 ## 段階PR計画
 
@@ -161,15 +165,20 @@ flowchart LR
 
 ## 詳細チェックリスト
 
-Phase 0の完了項目とPhase 1以降の未着手項目を一覧にします。
+Phase 0からPhase 1cまでの項目と、Phase 2の未着手項目を一覧にします。
 
 - [x] Phase 0: CNCF Sandbox基礎ファイル(`README.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md`、`GOVERNANCE.md`、`AGENTS.md`、`.gitignore`)整備
 - [x] Phase 0: アーキテクチャ設計図(`docs/artifact/coracle-architecture.drawio.svg`および2倍スケールPNG)作成
 - [x] Phase 0: 薄い地図Plan(`0001`)および初期ADR(`0001`、`0002`)作成
 - [x] Phase 0: TLA+初期仕様(`spec/tla/CoracleControlPlane.tla`および`.cfg`)作成
-- [ ] Phase 1a: `coracle-ports`・`coracle-core`・`coracle-verify`・`coracle-wasm`実装と`wasm32`/ネイティブ両立確認
-- [ ] Phase 1b: `coracle-local`(親Supervisor + `wasmtime`隔離子Facet + 独立SQLite)実装と実kubelet E2E(Scenario 1〜5)通過
-- [ ] Phase 1c: Cloudflare DO/Facetsアダプタ実装(同一`wasm32`バイナリ)とScenario 6通過
+- [x] Phase 1a: `coracle-ports`・`coracle-core`・`coracle-verify`・`coracle-wasm`実装と`wasm32`/ネイティブ両立確認
+- [x] Phase 1b: `coracle-local`(親Supervisor + `wasmtime`隔離子Facet + 独立SQLite)実装と実kubelet E2E(Scenario 1〜5)通過
+- [x] Phase 1c: HTTP境界を`coracle-api`へ集約し、Adapter 2を載せ替え
+- [x] Phase 1c: 親Cluster DO用の`coracle_parent_eval`(効果ジャーナル)を`coracle-wasm`へ追加
+- [x] Phase 1c: Cloudflare DO/Facetsアダプタ実装(同一`wasm32`バイナリ、`ctx.facets`の`get()`/`abort()`/`delete()`、outbox、オンデマンドalarm、WebSocket Hibernation)
+- [x] Phase 1c: `workerd`上のalarm規約テスト(空状態で張らない、Lease失効でNotReady、意図とoutboxの再送で収束して解除)
+- [x] Phase 1c: `workerd`上のScenario 1〜5・Red Team・Facet障害のE2EとScenario 6(2アダプタ等価性)をCIへ追加
+- [ ] Phase 1c: 実エッジ(Cloudflare本番)での実kubelet E2E
 - [ ] Phase 2: Outbound Reverse Tunnel、CRD、Deployment対応と`lab v2`ドッグフーディング
 
 ## 参考文献
@@ -177,4 +186,7 @@ Phase 0の完了項目とPhase 1以降の未着手項目を一覧にします。
 - [README.md](../../README.md)
 - [ADR 0001: Functional Core and Dual Adapters](../adr/0001-functional-core-and-dual-adapters.md)
 - [ADR 0002: Formal Verification Stack](../adr/0002-formal-verification-stack.md)
+- [ADR 0003: Cloudflareアダプタの効果ジャーナル、outbox、オンデマンドalarmと共有のHTTP境界](../adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md)
+- [Standalone隔離ランタイム 実kubelet接続 手順書](../runbooks/standalone-kubelet-e2e.md)
+- [Cloudflare DO/Facetsアダプタ workerd E2E 手順書](../runbooks/cloudflare-do-facets-e2e.md)
 - [TLA+ Specification: CoracleControlPlane.tla](../../spec/tla/CoracleControlPlane.tla)
