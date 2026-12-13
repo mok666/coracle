@@ -845,14 +845,45 @@ impl PodRefs {
 /// like a spec change.
 #[must_use]
 pub fn canonical_wire_spec_json(pod: &Pod) -> String {
-    if !pod.spec.wire_spec_json.is_empty() {
-        return pod.spec.wire_spec_json.clone();
-    }
+    // Every stored form goes through the same decoder as a request, so a spec stored by
+    // an older build (legacy empty form, or a non-empty spec without the defaults a
+    // current decode adds) compares by meaning against a re-encoded client update.
     let encoded = encode_object(&KubeObject::Pod(pod.clone()));
     let spec = encoded.get("spec").and_then(Value::as_object);
-    decode_pod_spec(spec)
-        .map(|s| s.wire_spec_json)
-        .unwrap_or_default()
+    decode_pod_spec(spec).map_or_else(|_| pod.spec.wire_spec_json.clone(), |s| s.wire_spec_json)
+}
+
+/// Sets `key` unless it already holds a value. An explicit `null` counts as unset, as
+/// in Go's JSON decoding into a pointer field that kube-apiserver then defaults.
+fn default_field(m: &mut Map<String, Value>, key: &str, v: Value) {
+    match m.get(key) {
+        None | Some(Value::Null) => {
+            m.insert(key.to_owned(), v);
+        }
+        Some(_) => {}
+    }
+}
+
+/// `0644`, the default file mode of ConfigMap, Secret, projected and downward-API volumes.
+const DEFAULT_VOLUME_MODE: u32 = 0o644;
+
+/// kube-apiserver's volume defaulting: kubelet v1.34 refuses to set up a ConfigMap,
+/// Secret, projected or downward-API volume whose `defaultMode` is `nil`.
+fn default_volume(v: &mut Map<String, Value>) {
+    for source in ["configMap", "secret", "projected", "downwardAPI"] {
+        if let Some(Value::Object(src)) = v.get_mut(source) {
+            default_field(src, "defaultMode", json!(DEFAULT_VOLUME_MODE));
+        }
+    }
+    if let Some(Value::Object(projected)) = v.get_mut("projected") {
+        if let Some(Value::Array(sources)) = projected.get_mut("sources") {
+            for s in sources.iter_mut().filter_map(Value::as_object_mut) {
+                if let Some(Value::Object(tok)) = s.get_mut("serviceAccountToken") {
+                    default_field(tok, "expirationSeconds", json!(3600));
+                }
+            }
+        }
+    }
 }
 
 /// kube-apiserver's Pod defaulting (`pkg/apis/core/v1/defaults.go`) for the fields a
@@ -861,9 +892,7 @@ pub fn canonical_wire_spec_json(pod: &Pod) -> String {
 /// different user-namespace settings, and an empty `dnsPolicy` is rejected. Defaulting
 /// is idempotent, so a re-encoded spec still compares equal to the stored one.
 fn default_pod_spec(spec: &mut Map<String, Value>) {
-    let mut set = |k: &str, v: Value| {
-        spec.entry(k.to_owned()).or_insert(v);
-    };
+    let mut set = |k: &str, v: Value| default_field(spec, k, v);
     set("dnsPolicy", json!("ClusterFirst"));
     set("restartPolicy", json!("Always"));
     set("terminationGracePeriodSeconds", json!(30));
@@ -879,11 +908,15 @@ fn default_pod_spec(spec: &mut Map<String, Value>) {
                 .get("image")
                 .and_then(Value::as_str)
                 .map_or("IfNotPresent", default_image_pull_policy);
-            c.entry("imagePullPolicy").or_insert(json!(pull));
-            c.entry("terminationMessagePath")
-                .or_insert(json!("/dev/termination-log"));
-            c.entry("terminationMessagePolicy").or_insert(json!("File"));
-            c.entry("resources").or_insert(json!({}));
+            default_field(c, "imagePullPolicy", json!(pull));
+            default_field(c, "terminationMessagePath", json!("/dev/termination-log"));
+            default_field(c, "terminationMessagePolicy", json!("File"));
+            default_field(c, "resources", json!({}));
+        }
+    }
+    if let Some(Value::Array(volumes)) = spec.get_mut("volumes") {
+        for v in volumes.iter_mut().filter_map(Value::as_object_mut) {
+            default_volume(v);
         }
     }
 }
@@ -1372,7 +1405,10 @@ mod tests {
             wire["spec"]["containers"][0]["imagePullPolicy"],
             "IfNotPresent"
         );
-        assert_eq!(wire["spec"]["volumes"], body["spec"]["volumes"]);
+        assert_eq!(
+            wire["spec"]["volumes"],
+            json!([{"name": "cfg", "configMap": {"name": "c1", "defaultMode": 420}}])
+        );
         assert_eq!(wire["spec"]["restartPolicy"], json!("Always"));
         assert_eq!(wire["spec"]["containers"][0]["image"], json!("nginx:1.27"));
         // nodeName is core-authoritative: the bind overrides it, unbinding removes it.
@@ -1469,5 +1505,64 @@ mod tests {
         };
         let spec: Value = serde_json::from_str(&q.spec.wire_spec_json).unwrap();
         assert_eq!(spec["securityContext"], json!({}));
+    }
+
+    #[test]
+    fn volume_modes_and_explicit_nulls_get_kube_apiserver_defaults() {
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {
+                "enableServiceLinks": null,
+                "securityContext": null,
+                "containers": [{"name": "a", "image": "busybox:1.36", "imagePullPolicy": null}],
+                "volumes": [
+                    {"name": "cm", "configMap": {"name": "c"}},
+                    {"name": "sec", "secret": {"secretName": "s", "defaultMode": 256}},
+                    {"name": "proj", "projected": {"sources": [
+                        {"serviceAccountToken": {"path": "token"}}
+                    ]}},
+                    {"name": "dapi", "downwardAPI": {"defaultMode": null}},
+                    {"name": "tmp", "emptyDir": {}}
+                ]
+            }
+        });
+        let KubeObject::Pod(p) = decode_object(ResourceKind::Pod, &pod).unwrap() else {
+            unreachable!()
+        };
+        let spec: Value = serde_json::from_str(&p.spec.wire_spec_json).unwrap();
+        assert_eq!(spec["enableServiceLinks"], true);
+        assert_eq!(spec["securityContext"], json!({}));
+        assert_eq!(spec["containers"][0]["imagePullPolicy"], "IfNotPresent");
+        let vols = &spec["volumes"];
+        assert_eq!(vols[0]["configMap"]["defaultMode"], 420);
+        assert_eq!(vols[1]["secret"]["defaultMode"], 256, "explicit mode kept");
+        assert_eq!(vols[2]["projected"]["defaultMode"], 420);
+        assert_eq!(
+            vols[2]["projected"]["sources"][0]["serviceAccountToken"]["expirationSeconds"],
+            3600
+        );
+        assert_eq!(vols[3]["downwardAPI"]["defaultMode"], 420);
+        assert!(vols[4]["emptyDir"].get("defaultMode").is_none());
+    }
+
+    #[test]
+    fn a_spec_stored_without_defaults_compares_by_meaning() {
+        let body = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {"containers": [{"name": "a", "image": "busybox:1.36"}]}
+        });
+        let KubeObject::Pod(current) = decode_object(ResourceKind::Pod, &body).unwrap() else {
+            unreachable!()
+        };
+        // As an older build stored it: the client's spec verbatim, no defaults.
+        let mut old = current.clone();
+        old.spec.wire_spec_json =
+            r#"{"containers":[{"image":"busybox:1.36","name":"a"}]}"#.to_owned();
+        assert_eq!(
+            canonical_wire_spec_json(&old),
+            canonical_wire_spec_json(&current)
+        );
     }
 }

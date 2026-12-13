@@ -326,3 +326,124 @@ async fn node_status_capacity_round_trips_for_kubelet_admission() {
     assert_eq!(put_back["status"]["allocatable"]["pods"], "100");
     srv.shutdown().await;
 }
+
+/// The `dryRun` check decodes the query like the handlers do: a percent-encoded key is
+/// still refused, on create and on delete, and nothing is stored or removed.
+#[tokio::test]
+async fn percent_encoded_dry_run_key_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(config(dir.path()), &http).await;
+    for key in ["%64ryRun", "dry%52un", "%64%72%79%52%75%6E"] {
+        json_of(
+            post(
+                &http,
+                &format!("{base}{CMS}?{key}=All"),
+                ADMIN,
+                &cm_obj("default", "ghost", &[], &[]),
+            )
+            .await,
+            400,
+            key,
+        )
+        .await;
+        assert_eq!(
+            get(&http, &format!("{base}{CMS}/ghost"), ADMIN)
+                .await
+                .status(),
+            404,
+            "{key}"
+        );
+    }
+    json_of(
+        post(
+            &http,
+            &format!("{base}{CMS}"),
+            ADMIN,
+            &cm_obj("default", "keep", &[], &[]),
+        )
+        .await,
+        201,
+        "create",
+    )
+    .await;
+    let item = format!("{base}{CMS}/keep");
+    json_of(
+        auth(http.delete(format!("{item}?%64ryRun=All")), ADMIN)
+            .send()
+            .await
+            .unwrap(),
+        400,
+        "encoded dry-run delete",
+    )
+    .await;
+    assert_eq!(get(&http, &item, ADMIN).await.status(), 200);
+    srv.shutdown().await;
+}
+
+/// A terminating Pod stored by an older build, whose non-empty spec lacks the defaults
+/// a current decode adds, can still release its Finalizers with a metadata-only PATCH
+/// and with a PUT of the object as read.
+#[tokio::test]
+async fn pod_stored_without_defaults_can_release_its_finalizers() {
+    use coracle_ports::{CallerIdentity, KubeObject, ObjectMeta, Pod, PodPhase, PodSpec};
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(config(dir.path()), &http).await;
+    for (name, release_with_put) in [("old-patch", false), ("old-put", true)] {
+        let mut meta = ObjectMeta::new(name, Some("default".to_owned()));
+        meta.finalizers = vec!["example.com/a".to_owned()];
+        let pod = Pod {
+            meta,
+            spec: PodSpec {
+                node_name: None,
+                service_account_name: "default".to_owned(),
+                referenced_secrets: Vec::new(),
+                referenced_config_maps: vec!["c".to_owned()],
+                containers: vec!["app".to_owned()],
+                wire_spec_json: r#"{"containers":[{"image":"busybox:1.36","name":"app"}],"volumes":[{"configMap":{"name":"c"},"name":"cfg"}]}"#.to_owned(),
+            },
+            phase: PodPhase::Pending,
+        };
+        srv.runtime()
+            .cp
+            .lock()
+            .unwrap()
+            .create(&CallerIdentity::ClusterAdmin, KubeObject::Pod(pod))
+            .unwrap();
+        let item = format!("{base}{PODS}/{name}");
+        json_of(
+            auth(http.delete(&item), ADMIN).send().await.unwrap(),
+            200,
+            "delete",
+        )
+        .await;
+        if release_with_put {
+            let mut cur = json_of(get(&http, &item, ADMIN).await, 200, "get").await;
+            cur["metadata"]["finalizers"] = json!([]);
+            json_of(
+                put(&http, &item, ADMIN, &cur).await,
+                200,
+                "finalizer-only put",
+            )
+            .await;
+        } else {
+            json_of(
+                patch(
+                    &http,
+                    &item,
+                    ADMIN,
+                    MERGE,
+                    &json!({"metadata": {"finalizers": null}}),
+                )
+                .await,
+                200,
+                "finalizer-only patch",
+            )
+            .await;
+        }
+        srv.runtime().cp.lock().unwrap().reconcile_facets().unwrap();
+        assert_eq!(get(&http, &item, ADMIN).await.status(), 404, "{name}");
+    }
+    srv.shutdown().await;
+}
