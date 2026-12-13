@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/coracle-ports",
+    "crates/coracle-core",
+    "crates/coracle-wasm",
+    "crates/coracle-verify",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/mok666/coracle"
+rust-version = "1.82"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "warn"
+
+[workspace.dependencies]
+coracle-ports = { path = "crates/coracle-ports" }
+coracle-core = { path = "crates/coracle-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+proptest = "1"
+stateright = "0.31"
