@@ -28,6 +28,7 @@ import type {
 import {
   applyEffects,
   backoff,
+  decodeOutboxOp,
   deferPendingIntents,
   markLeasesSwept,
   migrate,
@@ -313,8 +314,8 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   private async deliverNow(ns: string): Promise<void> {
     for (;;) {
       const rows = this.sql
-        .exec<{ seq: number; op: string; next_attempt_at: number }>(
-          "SELECT seq, op, next_attempt_at FROM outbox WHERE ns = ? ORDER BY seq LIMIT ?",
+        .exec<{ seq: number; op: string; row_json: string | null; next_attempt_at: number }>(
+          "SELECT seq, op, row_json, next_attempt_at FROM outbox WHERE ns = ? ORDER BY seq LIMIT ?",
           ns,
           OUTBOX_BATCH,
         )
@@ -331,7 +332,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         if (!first) {
           break;
         }
-        const op = JSON.parse(first.op) as FacetOp;
+        const op = decodeOutboxOp(first);
         let lastSeq = first.seq;
         try {
           this.assertReachable(ns);
@@ -342,7 +343,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
               if (!r) {
                 break;
               }
-              const o = JSON.parse(r.op) as FacetOp;
+              const o = decodeOutboxOp(r);
               if (o.op === "put") {
                 batch.push({ op: "put", row: o.row });
               } else if (o.op === "delete") {
