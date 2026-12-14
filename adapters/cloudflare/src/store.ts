@@ -78,6 +78,14 @@ export function migrate(sql: SqlStorage): void {
       sql.exec(`ALTER TABLE facets ADD COLUMN ${col} ${def}`);
     }
   }
+  // Facets aborted under the old schema kept one shared probe time in meta_kv: give
+  // each of them that time (or "due now"), so the alarm still covers them.
+  sql.exec(
+    `UPDATE facets SET probe_at = COALESCE(
+       (SELECT value FROM meta_kv WHERE key = 'facet_probe_at'), 0)
+     WHERE alive = 0 AND probe_at IS NULL`,
+  );
+  sql.exec("DELETE FROM meta_kv WHERE key IN ('facet_probe_at', 'facet_probe_failures')");
   sql.exec("DROP INDEX IF EXISTS facets_down");
   sql.exec("CREATE INDEX IF NOT EXISTS facets_probe ON facets (probe_at) WHERE alive = 0");
   // Stores created before row_json existed gain the column (their rows keep the old form).

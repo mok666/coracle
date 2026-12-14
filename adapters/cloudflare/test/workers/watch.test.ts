@@ -90,6 +90,17 @@ describe("chunked Watch", () => {
     expect(names.indexOf("after")).toBe(names.length - 1);
   });
 
+  it("ends a Watch already past timeoutSeconds=0 without sending its initial list", async () => {
+    const stub = cluster("watch-timeout-zero");
+    await bootstrap(stub);
+    expect(await post(stub, CM, configMap("c"))).toBe(201);
+    const watch = await stub.fetch(`https://coracle.test${CM}?watch=true&timeoutSeconds=0`, {
+      headers: { authorization: ADMIN },
+    });
+    expect(watch.status).toBe(200);
+    expect(await watch.text()).toBe("");
+  });
+
   it("delivers an initial list larger than the unread-frame bound in full", async () => {
     const stub = cluster("watch-big-initial");
     await bootstrap(stub);
