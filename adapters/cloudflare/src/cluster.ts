@@ -61,6 +61,13 @@ interface WsAttachment {
   deadline: number | null;
 }
 
+interface ExecResult {
+  http: HttpOutcome | null;
+  frame: unknown;
+  /** Namespaces whose facets this command queued operations for. */
+  touched: string[];
+}
+
 interface ChunkedStream {
   kind: "chunked";
   /** The initial list, served one frame per read before any live frame. */
@@ -259,15 +266,12 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   }
 
   /** Runs one command and commits its effects before returning. */
-  private async exec(cmd: ParentCommand): Promise<{ http: HttpOutcome | null; frame: unknown }> {
+  private async exec(cmd: ParentCommand): Promise<ExecResult> {
     return this.execWith(await this.runtime(), cmd);
   }
 
   /** Synchronous: nothing else runs between the evaluation and its commit. */
-  private execWith(
-    guest: WasmGuest,
-    cmd: ParentCommand,
-  ): { http: HttpOutcome | null; frame: unknown } {
+  private execWith(guest: WasmGuest, cmd: ParentCommand): ExecResult {
     let resp: ReturnType<WasmGuest["parent"]>;
     try {
       resp = guest.parent(cmd);
@@ -279,7 +283,11 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       throw new ShellError(resp.status_code, resp.message);
     }
     this.commit(resp.effects);
-    return { http: resp.http, frame: resp.frame };
+    return {
+      http: resp.http,
+      frame: resp.frame,
+      touched: [...new Set(resp.effects.facet_ops.map((op) => op.ns))],
+    };
   }
 
   private lastEffects: Effects | null = null;
@@ -447,15 +455,15 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   // -------------------------------------------------------------------------
 
   /** Facet intent replay, Lease expiry -> NotReady, single-bind scheduling. */
-  private async tick(): Promise<number> {
+  private async tick(): Promise<{ pending: number; touched: string[] }> {
     const now = this.now();
-    await this.exec({ op: "tick", now_ms: now });
+    const { touched } = await this.exec({ op: "tick", now_ms: now });
     markLeasesSwept(this.sql, now);
     const pending = this.lastEffects?.pending_intents ?? 0;
     if (pending > 0) {
       deferPendingIntents(this.sql, this.now());
     }
-    return pending;
+    return { pending, touched };
   }
 
   /**
@@ -757,6 +765,9 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       },
       { highWaterMark: 0 },
     );
+    if (expired) {
+      return new Response(readable, { headers: { "content-type": "application/json" } });
+    }
     if (out.timeout_secs !== null) {
       stream.timers.push(
         setTimeout(() => {
@@ -833,7 +844,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     // synchronous step: no other request can commit (and fan frames out) in between.
     const now = this.now();
     const stream = this.nextStream++;
-    const { http } = this.execWith(guest, {
+    const { http, touched } = this.execWith(guest, {
       op: "http",
       now_ms: now,
       method: request.method.toUpperCase(),
@@ -851,10 +862,15 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     // await, so frames committed by concurrent requests follow the initial list.
     const watch = http.kind === "watch" ? this.startWatch(request, http, now) : null;
     const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
+    const mine = new Set(touched);
     if (mutating && http.kind === "json" && http.status < 400 && this.controllers() === "auto") {
-      await this.tick();
+      for (const ns of (await this.tick()).touched) {
+        mine.add(ns);
+      }
     }
-    await Promise.all(this.deliveries.values());
+    // Wait only for this request's own facets: a slow facet elsewhere must not hold
+    // back answers the Parent has already committed.
+    await Promise.all([...mine].map((ns) => this.deliveries.get(ns)));
     await this.rearm();
     switch (http.kind) {
       case "json":
@@ -913,7 +929,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       return Response.json({ now: cur + ms });
     }
     if (post && head === "tick") {
-      const pending = await this.tick();
+      const { pending } = await this.tick();
       await Promise.all(this.deliveries.values());
       await this.rearm();
       return Response.json({ pending_intents: pending });
