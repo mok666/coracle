@@ -240,4 +240,35 @@ describe("on-demand alarm()", () => {
     expect(stored.some((r) => r.includes('"c2"'))).toBe(true);
     expect(await alarmAt(stub)).toBeNull();
   });
+
+  it("(3e) a facet dump() failing while the Parent rehydrates re-arms the alarm", async () => {
+    const stub = cluster("alarm-dump");
+    await bootstrap(stub);
+    await admin(stub, "facets/default/partition?on=true");
+    const cm = await call(stub, "POST", "/api/v1/namespaces/default/configmaps", ADMIN, {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: "c" },
+      data: { k: "v" },
+    });
+    expect(cm.status).toBe(201);
+    // The Parent's runtime is gone; rebuilding it needs default's dump(), which fails.
+    await admin(stub, "restart");
+    await admin(stub, "clock/advance?ms=60000");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    // The failure stayed inside alarm(): the DO was not reset and the alarm is re-armed.
+    expect(await alarmAt(stub)).not.toBeNull();
+    expect(
+      await runInDurableObject(stub, (_, state) => state.storage.kv.get<number>("alarm_failures")),
+    ).toBe(1);
+
+    // Healed: the next alarm rehydrates, delivers the write and disarms.
+    await admin(stub, "facets/default/partition?on=false");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await admin(stub, "state")).toMatchObject({ outbox: 0 });
+    expect(
+      await runInDurableObject(stub, (_, state) => state.storage.kv.get<number>("alarm_failures")),
+    ).toBeUndefined();
+    expect(await alarmAt(stub)).toBeNull();
+  });
 });

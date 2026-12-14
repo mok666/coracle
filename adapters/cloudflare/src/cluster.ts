@@ -167,12 +167,17 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     migrate(this.sql);
     // An alarm the platform gave up on (after its retries) must not strand pending
     // work: any wake-up re-plans it from the durable deadlines.
+    // Nothing may throw out of a `blockConcurrencyWhile()` callback: that resets the DO.
     void ctx.blockConcurrencyWhile(async () => {
-      if ((await ctx.storage.getAlarm()) === null) {
-        const at = this.plannedAlarm();
-        if (at !== null) {
-          await ctx.storage.setAlarm(at);
+      try {
+        if ((await ctx.storage.getAlarm()) === null) {
+          const at = this.plannedAlarm();
+          if (at !== null) {
+            await ctx.storage.setAlarm(at);
+          }
         }
+      } catch (e) {
+        console.error(`coracle: could not restore the alarm: ${String(e)}`);
       }
     });
   }
@@ -206,7 +211,22 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     if (this.guest) {
       return this.guest;
     }
-    return this.ctx.blockConcurrencyWhile(async () => this.guest ?? (await this.rehydrate()));
+    // A failed rehydration (e.g. a facet `dump()` RPC failing) is caught inside the
+    // callback and rethrown outside it: an exception escaping `blockConcurrencyWhile()`
+    // resets the whole DO, which would skip `alarm()`'s own re-arming with backoff.
+    const result = await this.ctx.blockConcurrencyWhile(
+      async (): Promise<{ guest: WasmGuest } | { error: unknown }> => {
+        try {
+          return { guest: this.guest ?? (await this.rehydrate()) };
+        } catch (error) {
+          return { error };
+        }
+      },
+    );
+    if ("error" in result) {
+      throw result.error;
+    }
+    return result.guest;
   }
 
   private async rehydrate(): Promise<WasmGuest> {
@@ -214,6 +234,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     const snap = readSnapshot(this.sql);
     const facets = [];
     for (const f of snap.facets) {
+      this.assertReachable(f.ns);
       facets.push({ ...f, objects: await this.facet(f.ns).dump() });
     }
     // Hibernated WebSocket Watches resume only if they had seen every committed event;
