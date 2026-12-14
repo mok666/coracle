@@ -42,6 +42,8 @@ Phase 1c では、Adapter 2(Standalone)と同じ `wasm32` バイナリで Adapte
 - 親は毎回 `Effects` を JSON で wasm の外へ出すので、書き込みの多い要求ではシリアライズの手間が増える。
 - 子 Facet の SQLite は親の書き込みを後から追う写しになる。親が正で、子は outbox が空になった時点で追いつく。
 - Pod 削除の猶予期限は core に無いので、alarm の期限にはまだ入れていない。
+- 親のランタイムは、全 Facet の SQLite の写し(dump)を読めてから起動する。ある Facet の dump が失敗し続けると、親全体が起動できない。`ctx.facets` の子は親と同じ場所で動き、dump はその場の SQLite を読むだけなので、失敗し続けるのは同じ DO の保存域の故障に当たる。Adapter 2 も Facet の SQLite を開けなければ起動しない。障害を当の Namespace に閉じ込める(その Namespace だけ 503 にして、あとから読み込む)形は Phase 2 で扱う。
+- outbox の行は、put の object の JSON を `row_json` 列にそのまま持ち、操作の JSON の中へ入れ直さない。入れ直すとエスケープが一段増え、DO SQLite の 1 行の上限に先に当たるため。
 
 ## Alternatives Considered
 

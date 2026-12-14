@@ -59,12 +59,19 @@ export function migrate(sql: SqlStorage): void {
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       ns TEXT NOT NULL,
       op TEXT NOT NULL,
+      -- A put's object JSON, kept as is: nesting it inside the op column would escape it again.
+      row_json TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
       next_attempt_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS outbox_due ON outbox (next_attempt_at);
     CREATE INDEX IF NOT EXISTS outbox_by_ns ON outbox (ns, seq);
   `);
+  // Stores created before row_json existed gain the column (their rows keep the old form).
+  const cols = sql.exec<{ name: string }>("PRAGMA table_info(outbox)").toArray();
+  if (!cols.some((c) => c.name === "row_json")) {
+    sql.exec("ALTER TABLE outbox ADD COLUMN row_json TEXT");
+  }
 }
 
 export interface DurableSnapshot {
@@ -73,6 +80,30 @@ export interface DurableSnapshot {
   supervisorState: string | null;
   facets: { ns: string; alive: boolean; abort_count: number }[];
   pendingFacetOps: FacetOp[];
+}
+
+/** The stored form of one outbox entry. */
+export type OutboxRow = {
+  op: string;
+  row_json: string | null;
+};
+
+/** Splits a put's object JSON out of the operation, so it is serialized only once. */
+export function encodeOutboxOp(op: FacetOp): OutboxRow {
+  if (op.op !== "put") {
+    return { op: JSON.stringify(op), row_json: null };
+  }
+  const { json, ...meta } = op.row;
+  return { op: JSON.stringify({ ...op, row: meta }), row_json: json };
+}
+
+export function decodeOutboxOp(r: OutboxRow): FacetOp {
+  const op = JSON.parse(r.op) as FacetOp;
+  if (op.op === "put") {
+    // Entries written before row_json existed still carry the JSON inside `op`.
+    return { ...op, row: { ...op.row, json: r.row_json ?? op.row.json } };
+  }
+  return op;
 }
 
 export function readSnapshot(sql: SqlStorage): DurableSnapshot {
@@ -91,9 +122,9 @@ export function readSnapshot(sql: SqlStorage): DurableSnapshot {
     .toArray()
     .map((r) => ({ ns: r.ns, alive: r.alive !== 0, abort_count: r.abort_count }));
   const pendingFacetOps = sql
-    .exec<{ op: string }>("SELECT op FROM outbox ORDER BY seq")
+    .exec<OutboxRow>("SELECT op, row_json FROM outbox ORDER BY seq")
     .toArray()
-    .map((r) => JSON.parse(r.op) as FacetOp);
+    .map(decodeOutboxOp);
   return {
     rv,
     clusterObjects,
@@ -169,10 +200,12 @@ export function applyEffects(sql: SqlStorage, fx: Effects, now: number): void {
         op.ns,
       )
       .toArray()[0];
+    const stored = encodeOutboxOp(op);
     sql.exec(
-      "INSERT INTO outbox (ns, op, attempts, next_attempt_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO outbox (ns, op, row_json, attempts, next_attempt_at) VALUES (?, ?, ?, ?, ?)",
       op.ns,
-      JSON.stringify(op),
+      stored.op,
+      stored.row_json,
       head?.attempts ?? 0,
       Math.max(now, head?.next_attempt_at ?? now),
     );
