@@ -42,6 +42,13 @@ async function bootstrap(stub: Stub) {
   ).toBe(201);
 }
 
+async function state(stub: Stub): Promise<Record<string, unknown>> {
+  const resp = await stub.fetch("https://coracle.test/_coracle/admin/state", {
+    headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
+  });
+  return (await resp.json()) as Record<string, unknown>;
+}
+
 async function admin(stub: Stub, path: string) {
   const resp = await stub.fetch(`https://coracle.test/_coracle/admin/${path}`, {
     method: "POST",
@@ -125,6 +132,23 @@ describe("chunked Watch", () => {
     expect(text).not.toContain('"late"');
   });
 
+  it("hands out nothing once read after the deadline, before any timer, alarm or send", async () => {
+    const stub = cluster("watch-deadline-read");
+    await bootstrap(stub);
+    for (let i = 0; i < 20; i++) {
+      expect(await post(stub, CM, configMap(`unread-${i}`))).toBe(201);
+    }
+    const watch = await stub.fetch(`https://coracle.test${CM}?watch=true&timeoutSeconds=30`, {
+      headers: { authorization: ADMIN },
+    });
+    expect(watch.status).toBe(200);
+    await admin(stub, "clock/advance?ms=31000");
+    // The transport pulls one frame ahead when the response starts (before the
+    // deadline); every read after the deadline hands out nothing.
+    const lines = (await watch.text()).split("\n").filter((l) => l !== "");
+    expect(lines.length).toBeLessThanOrEqual(1);
+  });
+
   it("answers a write in one namespace while another namespace's facet hangs", async () => {
     const stub = cluster("watch-stalled-facet");
     await bootstrap(stub);
@@ -138,6 +162,10 @@ describe("chunked Watch", () => {
     await admin(stub, "facets/default/stall?on=true");
     // This write's own delivery hangs, so its answer waits ...
     const stuck = post(stub, CM, configMap("stuck"));
+    for (let i = 0; i < 100 && (await state(stub)).stalled_rpcs === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect((await state(stub)).stalled_rpcs).toBe(1);
     // ... but a committed write elsewhere is answered at once.
     expect(await post(stub, "/api/v1/namespaces/other/configmaps", configMap("free"))).toBe(201);
     await admin(stub, "facets/default/stall?on=false");

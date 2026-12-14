@@ -154,7 +154,10 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   private nextStream = 1;
   private readonly deliveries = new Map<string, Promise<void>>();
   /** Test hook: facets whose RPCs hang until released. */
-  private readonly stalls = new Map<string, { promise: Promise<void>; release: () => void }>();
+  private readonly stalls = new Map<
+    string,
+    { promise: Promise<void>; release: () => void; waiting: number }
+  >();
   /** Last known alarm time (`undefined` until read once from storage). */
   private alarmAt: number | null | undefined = undefined;
 
@@ -492,8 +495,10 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
 
   /** Test hook: a stalled facet's RPCs hang (neither answer nor fail) until released. */
   private async stalled(ns: string): Promise<void> {
-    if (this.stalls.has(ns)) {
-      await this.stalls.get(ns)?.promise;
+    const stall = this.stalls.get(ns);
+    if (stall) {
+      stall.waiting++;
+      await stall.promise;
     }
   }
 
@@ -763,6 +768,11 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       {
         pull: async (controller) => {
           for (;;) {
+            const deadline = this.deadlines.get(id);
+            if (deadline !== undefined && deadline <= this.now()) {
+              // Read after `timeoutSeconds`: nothing more is handed out.
+              this.expireStream(id);
+            }
             if (stream.next < stream.initial.length) {
               const f = stream.initial[stream.next];
               stream.initial[stream.next] = null;
@@ -989,7 +999,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
           const promise = new Promise<void>((r) => {
             release = r;
           });
-          this.stalls.set(ns, { promise, release });
+          this.stalls.set(ns, { promise, release, waiting: 0 });
         } else if (!on) {
           this.stalls.get(ns)?.release();
           this.stalls.delete(ns);
@@ -1029,6 +1039,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       controllers: this.controllers(),
       now: this.now(),
       streams: this.streams.size,
+      stalled_rpcs: [...this.stalls.values()].reduce((n, s) => n + s.waiting, 0),
     };
   }
 }
