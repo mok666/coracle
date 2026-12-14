@@ -141,6 +141,24 @@ describe("on-demand alarm()", () => {
     expect(await alarmAt(stub)).toBeNull();
   });
 
+  it("(3c) an aborted facet is probed and recovered by the alarm even with nothing else pending", async () => {
+    const stub = cluster("alarm-probe");
+    await bootstrap(stub);
+    await admin(stub, "facets/default/abort");
+    const down = await admin(stub, "state");
+    expect(down).toMatchObject({ outbox: 0, pending_intents: 0 });
+    // The probe is the only deadline: 1 s after the abort (runtime clock).
+    expect((down.next_deadline as number) - (down.now as number)).toBe(1_000);
+    expect(await alarmAt(stub)).not.toBeNull();
+
+    await admin(stub, "clock/advance?ms=1000");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const up = await admin(stub, "state");
+    expect(up.facets).toContainEqual({ ns: "default", alive: 1, abort_count: 1 });
+    expect(up).toMatchObject({ next_deadline: null });
+    expect(await alarmAt(stub)).toBeNull();
+  });
+
   it("(3b) undelivered facet writes are retried with backoff, then the alarm is cleared", async () => {
     const stub = cluster("alarm-outbox");
     await bootstrap(stub);

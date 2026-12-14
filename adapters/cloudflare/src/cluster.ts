@@ -34,6 +34,7 @@ import {
   migrate,
   nextDeadline,
   readSnapshot,
+  scheduleFacetProbe,
 } from "./store";
 
 const DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -151,6 +152,16 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     migrate(this.sql);
+    // An alarm the platform gave up on (after its retries) must not strand pending
+    // work: any wake-up re-plans it from the durable deadlines.
+    void ctx.blockConcurrencyWhile(async () => {
+      if ((await ctx.storage.getAlarm()) === null) {
+        const at = this.plannedAlarm();
+        if (at !== null) {
+          await ctx.storage.setAlarm(at);
+        }
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -248,7 +259,14 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
 
   /** Runs one command and commits its effects before returning. */
   private async exec(cmd: ParentCommand): Promise<{ http: HttpOutcome | null; frame: unknown }> {
-    const guest = await this.runtime();
+    return this.execWith(await this.runtime(), cmd);
+  }
+
+  /** Synchronous: nothing else runs between the evaluation and its commit. */
+  private execWith(
+    guest: WasmGuest,
+    cmd: ParentCommand,
+  ): { http: HttpOutcome | null; frame: unknown } {
     let resp: ReturnType<WasmGuest["parent"]>;
     try {
       resp = guest.parent(cmd);
@@ -274,21 +292,31 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       throw new ShellError(500, `failed to persist effects: ${String(e)}`);
     }
     this.lastEffects = fx;
+    // The alarm that covers what this commit made durable (a new Lease deadline, an
+    // intent, undelivered outbox rows) must be durable with it: `setAlarm` is issued
+    // with no await after `transactionSync`, so the DO's write coalescing commits both
+    // atomically, before any RPC starts or the Parent can stop.
+    const armed = this.armEarly(fx.facet_ops.length > 0);
     this.fanOut(fx.frames);
-    if (fx.facet_ops.length === 0) {
-      return;
-    }
-    // The alarm that resumes delivery after a stop must be durable together with the
-    // outbox rows: `setAlarm` is issued with no await after `transactionSync`, so the
-    // DO's write coalescing commits both atomically, before the first RPC starts.
-    const armed = this.armOutboxSafetyNet();
     for (const ns of new Set(fx.facet_ops.map((op) => op.ns))) {
       void this.deliver(ns, armed);
     }
   }
 
-  private armOutboxSafetyNet(): Promise<void> {
-    const at = Date.now() + OUTBOX_GRACE_MS;
+  /**
+   * Moves the alarm earlier if the durable deadlines (or, while facet operations are
+   * in flight, a short safety net) need it sooner. Never moves it later: the exact
+   * re-plan is `rearm()`'s, once the in-flight work settled.
+   */
+  private armEarly(delivering: boolean): Promise<void> {
+    const planned = this.plannedAlarm();
+    const candidates = [planned, delivering ? Date.now() + OUTBOX_GRACE_MS : null].filter(
+      (t): t is number => t !== null,
+    );
+    if (candidates.length === 0) {
+      return Promise.resolve();
+    }
+    const at = Math.min(...candidates);
     if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt <= at) {
       return Promise.resolve();
     }
@@ -449,6 +477,10 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       }
       await this.exec({ op: "facet_recover", now_ms: this.now(), ns });
     }
+    const stillDown = this.sql
+      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM facets WHERE alive = 0")
+      .one().n;
+    scheduleFacetProbe(this.sql, this.now(), stillDown);
   }
 
   /** Test hook: a partitioned facet's RPCs fail (simulated network/RPC failure). */
@@ -464,6 +496,23 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
    * on the wall clock, so a deterministic test clock never fires stale alarms.
    */
   private async rearm(): Promise<void> {
+    const wall = this.plannedAlarm();
+    const current = await this.ctx.storage.getAlarm();
+    if (wall === null) {
+      this.alarmAt = null;
+      if (current !== null) {
+        await this.ctx.storage.deleteAlarm();
+      }
+      return;
+    }
+    this.alarmAt = wall;
+    if (current !== wall) {
+      await this.ctx.storage.setAlarm(wall);
+    }
+  }
+
+  /** Wall-clock time of the earliest durable or in-memory deadline, or `null`. */
+  private plannedAlarm(): number | null {
     const now = this.now();
     const candidates: number[] = [];
     if (this.controllers() === "auto") {
@@ -483,24 +532,30 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     for (const d of this.deadlines.values()) {
       candidates.push(d);
     }
-    const current = await this.ctx.storage.getAlarm();
     if (candidates.length === 0) {
-      this.alarmAt = null;
-      if (current !== null) {
-        await this.ctx.storage.deleteAlarm();
-      }
-      return;
+      return null;
     }
-    const wall = Date.now() + Math.max(0, Math.min(...candidates) - now);
-    this.alarmAt = wall;
-    if (current !== wall) {
-      await this.ctx.storage.setAlarm(wall);
-    }
+    return Date.now() + Math.max(0, Math.min(...candidates) - now);
   }
 
   override async alarm(): Promise<void> {
     // The alarm being handled is spent; `rearm()` below plans the next one.
     this.alarmAt = null;
+    try {
+      await this.runAlarm();
+      this.ctx.storage.kv.delete("alarm_failures");
+    } catch (e) {
+      // Never leave pending work to the platform's bounded retries: re-arm ourselves,
+      // with backoff, for as long as the handler keeps failing.
+      const failures = (this.ctx.storage.kv.get<number>("alarm_failures") ?? 0) + 1;
+      this.ctx.storage.kv.put("alarm_failures", failures);
+      this.alarmAt = Date.now() + backoff(failures);
+      await this.ctx.storage.setAlarm(this.alarmAt);
+      console.error(`coracle: alarm failed (${failures}): ${String(e)}`);
+    }
+  }
+
+  private async runAlarm(): Promise<void> {
     await this.runtime();
     if (this.controllers() === "auto") {
       await this.restartAbortedFacets();
@@ -686,7 +741,16 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       { highWaterMark: 0 },
     );
     if (out.timeout_secs !== null) {
-      stream.timers.push(setTimeout(() => this.closeStream(out.stream), out.timeout_secs * 1000));
+      stream.timers.push(
+        setTimeout(() => {
+          // `timeoutSeconds` ends the Watch at its deadline: frames the client has not
+          // read by then are dropped (it resumes from the last RV it saw).
+          stream.next = stream.initial.length;
+          stream.initial = [];
+          stream.live.length = 0;
+          this.closeStream(out.stream);
+        }, out.timeout_secs * 1000),
+      );
     }
     if (out.allow_bookmarks) {
       stream.intervals.push(
@@ -747,10 +811,12 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     }
     const auth = request.headers.get("authorization");
     // Rehydration restores hibernated Watch ids first, so a new id never reuses one.
-    await this.runtime();
+    const guest = await this.runtime();
+    // From here, id allocation, evaluation, commit and Watch registration run in one
+    // synchronous step: no other request can commit (and fan frames out) in between.
     const now = this.now();
     const stream = this.nextStream++;
-    const { http } = await this.exec({
+    const { http } = this.execWith(guest, {
       op: "http",
       now_ms: now,
       method: request.method.toUpperCase(),

@@ -251,13 +251,15 @@ jobs:
           npx wrangler dev --env e2e --ip 127.0.0.1 --port 8787 > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
           WRANGLER_PID=$!
           trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
+          # Ready means HTTP 200 exactly (not a redirect, not an error).
+          ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/healthz)" = "200" ]; }
           for _ in $(seq 1 120); do
-            if curl -fsS -o /dev/null http://127.0.0.1:8787/healthz 2>/dev/null; then
+            if ready; then
               break
             fi
             sleep 1
           done
-          if ! curl -fsS -o /dev/null http://127.0.0.1:8787/healthz; then
+          if ! ready; then
             cat "$RUNNER_TEMP/wrangler-dev.log"
             exit 1
           fi
