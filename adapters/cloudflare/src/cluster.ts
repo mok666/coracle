@@ -153,6 +153,8 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   private readonly deadlines = new Map<number, number>();
   private nextStream = 1;
   private readonly deliveries = new Map<string, Promise<void>>();
+  /** Test hook: facets whose RPCs hang until released. */
+  private readonly stalls = new Map<string, { promise: Promise<void>; release: () => void }>();
   /** Last known alarm time (`undefined` until read once from storage). */
   private alarmAt: number | null | undefined = undefined;
 
@@ -373,6 +375,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         let lastSeq = first.seq;
         try {
           this.assertReachable(ns);
+          await this.stalled(ns);
           if (op.op === "put" || op.op === "delete") {
             const batch: FacetRowOp[] = [];
             while (i < rows.length) {
@@ -484,6 +487,13 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         continue;
       }
       await this.exec({ op: "facet_recover", now_ms: this.now(), ns });
+    }
+  }
+
+  /** Test hook: a stalled facet's RPCs hang (neither answer nor fail) until released. */
+  private async stalled(ns: string): Promise<void> {
+    if (this.stalls.has(ns)) {
+      await this.stalls.get(ns)?.promise;
     }
   }
 
@@ -622,9 +632,23 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     const now = this.now();
     for (const [id, deadline] of this.deadlines) {
       if (deadline <= now) {
-        this.closeStream(id);
+        this.expireStream(id);
       }
     }
+  }
+
+  /**
+   * `timeoutSeconds` ends the Watch at its deadline: frames a chunked client has not
+   * read by then are dropped (it resumes from the last RV it saw).
+   */
+  private expireStream(id: number): void {
+    const s = this.streams.get(id);
+    if (s?.kind === "chunked") {
+      s.initial = [];
+      s.next = 0;
+      s.live.length = 0;
+    }
+    this.closeStream(id);
   }
 
   private send(id: number, frame: unknown): void {
@@ -635,7 +659,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     const deadline = this.deadlines.get(id);
     if (deadline !== undefined && deadline <= this.now()) {
       // Past `timeoutSeconds`: the Watch ends instead of carrying newer events.
-      this.closeStream(id);
+      this.expireStream(id);
       return;
     }
     const text = JSON.stringify(frame);
@@ -771,14 +795,11 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     if (out.timeout_secs !== null) {
       stream.timers.push(
         setTimeout(() => {
-          // `timeoutSeconds` ends the Watch at its deadline: frames the client has not
-          // read by then are dropped (it resumes from the last RV it saw).
-          stream.next = stream.initial.length;
-          stream.initial = [];
-          stream.live.length = 0;
-          this.closeStream(out.stream);
+          this.expireStream(out.stream);
         }, out.timeout_secs * 1000),
       );
+      // Also a deadline the alarm and every send check, should the timer run late.
+      this.deadlines.set(out.stream, now + out.timeout_secs * 1000);
     }
     if (out.allow_bookmarks) {
       stream.intervals.push(
@@ -960,6 +981,20 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         await Promise.all(this.deliveries.values());
         await this.rearm();
         return Response.json(await this.state());
+      }
+      if (post && action === "stall") {
+        const on = url.searchParams.get("on") === "true";
+        if (on && !this.stalls.has(ns)) {
+          let release = () => {};
+          const promise = new Promise<void>((r) => {
+            release = r;
+          });
+          this.stalls.set(ns, { promise, release });
+        } else if (!on) {
+          this.stalls.get(ns)?.release();
+          this.stalls.delete(ns);
+        }
+        return Response.json({ stalled: on });
       }
       if (post && action === "partition") {
         const on = url.searchParams.get("on") === "true";
