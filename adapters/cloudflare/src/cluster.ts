@@ -37,8 +37,16 @@ import {
 
 const DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024;
 const BOOKMARK_INTERVAL_MS = 30_000;
-/** Frames a chunked Watch client may leave unread before it is disconnected. */
+/**
+ * Live frames a chunked Watch client may leave unread before it is disconnected. The
+ * initial list is not counted: it is served lazily, as the client reads.
+ */
 const MAX_UNREAD_FRAMES = 1024;
+/**
+ * Safety-net alarm armed before an outbox delivery starts: if the DO stops mid-delivery,
+ * this alarm resumes it. A delivery that completes in time disarms it again.
+ */
+const OUTBOX_GRACE_MS = 1_000;
 const OUTBOX_BATCH = 64;
 const encoder = new TextEncoder();
 
@@ -50,14 +58,50 @@ interface WsAttachment {
   deadline: number | null;
 }
 
-type Stream =
-  | {
-      kind: "chunked";
-      writer: WritableStreamDefaultWriter<Uint8Array>;
-      timers: ReturnType<typeof setTimeout>[];
-      intervals: ReturnType<typeof setInterval>[];
+interface ChunkedStream {
+  kind: "chunked";
+  /** The initial list, served one frame per read before any live frame. */
+  initial: unknown[];
+  next: number;
+  /** Live frames committed after the Watch started, bounded by MAX_UNREAD_FRAMES. */
+  live: Uint8Array[];
+  /** No more frames: end the body once `live` is drained. */
+  ended: boolean;
+  wake: (() => void) | null;
+  timers: ReturnType<typeof setTimeout>[];
+  intervals: ReturnType<typeof setInterval>[];
+}
+
+type Stream = ChunkedStream | { kind: "ws"; ws: WebSocket };
+
+/** Reads a request body, giving up (`null`) as soon as it grows past `max` bytes. */
+async function readBodyLimited(request: Request, max: number): Promise<Uint8Array | null> {
+  if (request.body === null) {
+    return new Uint8Array(0);
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
     }
-  | { kind: "ws"; ws: WebSocket };
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    body.set(c, at);
+    at += c.byteLength;
+  }
+  return body;
+}
 
 class ShellError extends Error {
   constructor(
@@ -99,6 +143,8 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   private readonly deadlines = new Map<number, number>();
   private nextStream = 1;
   private readonly deliveries = new Map<string, Promise<void>>();
+  /** Last known alarm time (`undefined` until read once from storage). */
+  private alarmAt: number | null | undefined = undefined;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -139,6 +185,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   }
 
   private async rehydrate(): Promise<WasmGuest> {
+    this.alarmAt = await this.ctx.storage.getAlarm();
     const snap = readSnapshot(this.sql);
     const facets = [];
     for (const f of snap.facets) {
@@ -227,9 +274,25 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     }
     this.lastEffects = fx;
     this.fanOut(fx.frames);
-    for (const ns of new Set(fx.facet_ops.map((op) => op.ns))) {
-      void this.deliver(ns);
+    if (fx.facet_ops.length === 0) {
+      return;
     }
+    // The alarm that resumes delivery after a stop must be durable together with the
+    // outbox rows: `setAlarm` is issued with no await after `transactionSync`, so the
+    // DO's write coalescing commits both atomically, before the first RPC starts.
+    const armed = this.armOutboxSafetyNet();
+    for (const ns of new Set(fx.facet_ops.map((op) => op.ns))) {
+      void this.deliver(ns, armed);
+    }
+  }
+
+  private armOutboxSafetyNet(): Promise<void> {
+    const at = Date.now() + OUTBOX_GRACE_MS;
+    if (this.alarmAt !== undefined && this.alarmAt !== null && this.alarmAt <= at) {
+      return Promise.resolve();
+    }
+    this.alarmAt = at;
+    return this.ctx.storage.setAlarm(at);
   }
 
   // -------------------------------------------------------------------------
@@ -237,9 +300,12 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   // -------------------------------------------------------------------------
 
   /** Serializes deliveries per facet, so operations reach each facet in commit order. */
-  private deliver(ns: string): Promise<void> {
+  private deliver(ns: string, armed?: Promise<void>): Promise<void> {
     const prev = this.deliveries.get(ns) ?? Promise.resolve();
-    const next = prev.then(() => this.deliverNow(ns)).catch(() => undefined);
+    const next = prev
+      .then(() => armed)
+      .then(() => this.deliverNow(ns))
+      .catch(() => undefined);
     this.deliveries.set(ns, next);
     return next;
   }
@@ -247,13 +313,16 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
   private async deliverNow(ns: string): Promise<void> {
     for (;;) {
       const rows = this.sql
-        .exec<{ seq: number; op: string }>(
-          "SELECT seq, op FROM outbox WHERE ns = ? ORDER BY seq LIMIT ?",
+        .exec<{ seq: number; op: string; next_attempt_at: number }>(
+          "SELECT seq, op, next_attempt_at FROM outbox WHERE ns = ? ORDER BY seq LIMIT ?",
           ns,
           OUTBOX_BATCH,
         )
         .toArray();
-      if (rows.length === 0) {
+      // FIFO per facet: a head entry still backing off holds back everything behind it
+      // (new writes included) until its retry time; the alarm resumes it then.
+      const head = rows[0];
+      if (head === undefined || head.next_attempt_at > this.now()) {
         return;
       }
       let i = 0;
@@ -415,18 +484,22 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     }
     const current = await this.ctx.storage.getAlarm();
     if (candidates.length === 0) {
+      this.alarmAt = null;
       if (current !== null) {
         await this.ctx.storage.deleteAlarm();
       }
       return;
     }
     const wall = Date.now() + Math.max(0, Math.min(...candidates) - now);
+    this.alarmAt = wall;
     if (current !== wall) {
       await this.ctx.storage.setAlarm(wall);
     }
   }
 
   override async alarm(): Promise<void> {
+    // The alarm being handled is spent; `rearm()` below plans the next one.
+    this.alarmAt = null;
     await this.runtime();
     if (this.controllers() === "auto") {
       await this.restartAbortedFacets();
@@ -503,13 +576,14 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       }
       return;
     }
-    const pending = s.writer.desiredSize;
-    if (pending !== null && pending < -MAX_UNREAD_FRAMES) {
-      // A client that stopped reading cannot grow the DO's memory without bound.
+    if (s.live.length >= MAX_UNREAD_FRAMES) {
+      // A client that stopped reading cannot grow the DO's memory without bound. The
+      // frames it already has queued are contiguous, so it resumes from the last one.
       this.closeStream(id);
       return;
     }
-    s.writer.write(encoder.encode(`${text}\n`)).catch(() => this.closeStream(id));
+    s.live.push(encoder.encode(`${text}\n`));
+    s.wake?.();
   }
 
   private closeStream(id: number): void {
@@ -526,7 +600,8 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       for (const t of s.intervals) {
         clearInterval(t);
       }
-      s.writer.close().catch(() => undefined);
+      s.ended = true;
+      s.wake?.();
     } else {
       try {
         s.ws.close(1000, "watch closed");
@@ -567,14 +642,48 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       }
       return new Response(null, { status: 101, webSocket: client });
     }
-    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-    const writer = writable.getWriter();
-    const stream: Stream = { kind: "chunked", writer, timers: [], intervals: [] };
+    const stream: ChunkedStream = {
+      kind: "chunked",
+      initial: out.initial,
+      next: 0,
+      live: [],
+      ended: false,
+      wake: null,
+      timers: [],
+      intervals: [],
+    };
     this.streams.set(out.stream, stream);
-    writer.closed.catch(() => this.closeStream(out.stream));
-    for (const f of out.initial) {
-      this.send(out.stream, f);
-    }
+    const id = out.stream;
+    const readable = new ReadableStream<Uint8Array>(
+      {
+        pull: async (controller) => {
+          for (;;) {
+            if (stream.next < stream.initial.length) {
+              const f = stream.initial[stream.next];
+              stream.initial[stream.next] = null;
+              stream.next++;
+              controller.enqueue(encoder.encode(`${JSON.stringify(f)}\n`));
+              return;
+            }
+            const frame = stream.live.shift();
+            if (frame) {
+              controller.enqueue(frame);
+              return;
+            }
+            if (stream.ended) {
+              controller.close();
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              stream.wake = resolve;
+            });
+            stream.wake = null;
+          }
+        },
+        cancel: () => this.closeStream(id),
+      },
+      { highWaterMark: 0 },
+    );
     if (out.timeout_secs !== null) {
       stream.timers.push(setTimeout(() => this.closeStream(out.stream), out.timeout_secs * 1000));
     }
@@ -631,11 +740,13 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     if (declared > maxBody) {
       return statusBody(413, "RequestEntityTooLarge", "request body is too large");
     }
-    const body = new Uint8Array(await request.arrayBuffer());
-    if (body.length > maxBody) {
+    const body = await readBodyLimited(request, maxBody);
+    if (body === null) {
       return statusBody(413, "RequestEntityTooLarge", "request body is too large");
     }
     const auth = request.headers.get("authorization");
+    // Rehydration restores hibernated Watch ids first, so a new id never reuses one.
+    await this.runtime();
     const now = this.now();
     const stream = this.nextStream++;
     const { http } = await this.exec({
@@ -652,6 +763,9 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     if (!http) {
       throw new ShellError(500, "parent runtime returned no HTTP outcome");
     }
+    // The runtime registered the Watch inside `exec`: register it here too before any
+    // await, so frames committed by concurrent requests follow the initial list.
+    const watch = http.kind === "watch" ? this.startWatch(request, http, now) : null;
     const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
     if (mutating && http.kind === "json" && http.status < 400 && this.controllers() === "auto") {
       await this.tick();
@@ -669,8 +783,13 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
           status: http.status,
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
+      case "not_allowed":
+        return new Response(JSON.stringify(http.body), {
+          status: 405,
+          headers: { "content-type": "application/json", allow: http.allow },
+        });
       case "watch":
-        return this.startWatch(request, http, now);
+        return watch as Response;
       default:
         throw new ShellError(500, "unknown HTTP outcome");
     }

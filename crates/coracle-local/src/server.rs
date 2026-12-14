@@ -386,6 +386,12 @@ async fn api_handler(
     };
     match dispatch(&mut cp, rt.auth.as_ref(), ADAPTER_INFO, &req) {
         ApiOutcome::Json { status, body } => json_response(status, &body),
+        ApiOutcome::NotAllowed { allow, body } => {
+            let mut resp = json_response(405, &body);
+            resp.headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static(allow));
+            resp
+        }
         ApiOutcome::Text { status, body } => Response::builder()
             .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

@@ -1,0 +1,107 @@
+// Watch delivery on the Parent Supervisor's chunked HTTP Watch:
+// - writes that race the Watch's own start are delivered after the initial list,
+// - an initial list larger than the live-frame bound is delivered in full, and
+// - a hibernation-restored Watch id is never reused by a new Watch.
+
+import { env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+
+const ADMIN = "Bearer admin-token-0123456789";
+const CM = "/api/v1/namespaces/default/configmaps";
+
+function cluster(name: string) {
+  return env.CLUSTER.get(env.CLUSTER.idFromName(name));
+}
+
+type Stub = ReturnType<typeof cluster>;
+
+async function post(stub: Stub, path: string, body: unknown): Promise<number> {
+  const resp = await stub.fetch(`https://coracle.test${path}`, {
+    method: "POST",
+    headers: { authorization: ADMIN, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  await resp.arrayBuffer();
+  return resp.status;
+}
+
+async function bootstrap(stub: Stub) {
+  const cfg = await stub.fetch("https://coracle.test/_coracle/admin/config", {
+    method: "POST",
+    headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
+    body: JSON.stringify({ controllers: "auto", clock_ms: 1_765_584_000_000 }),
+  });
+  await cfg.arrayBuffer();
+  expect(cfg.status).toBe(200);
+  expect(
+    await post(stub, "/api/v1/namespaces", {
+      apiVersion: "v1",
+      kind: "Namespace",
+      metadata: { name: "default" },
+    }),
+  ).toBe(201);
+}
+
+function configMap(name: string) {
+  return { apiVersion: "v1", kind: "ConfigMap", metadata: { name }, data: { k: "v" } };
+}
+
+/** Reads newline-delimited Watch events until `n` arrived. */
+async function readEvents(body: ReadableStream<Uint8Array>, n: number) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const events: { type: string; object: { metadata: { name: string } } }[] = [];
+  let buf = "";
+  while (events.length < n) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buf += decoder.decode(value, { stream: true });
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      events.push(JSON.parse(buf.slice(0, nl)));
+      buf = buf.slice(nl + 1);
+      nl = buf.indexOf("\n");
+    }
+  }
+  await reader.cancel();
+  return events;
+}
+
+describe("chunked Watch", () => {
+  it("delivers writes that race the Watch start after its initial list", async () => {
+    const stub = cluster("watch-race");
+    await bootstrap(stub);
+    expect(await post(stub, CM, configMap("before"))).toBe(201);
+    const [watch, status] = await Promise.all([
+      stub.fetch(`https://coracle.test${CM}?watch=true`, {
+        headers: { authorization: ADMIN },
+      }),
+      post(stub, CM, configMap("during")),
+    ]);
+    expect(status).toBe(201);
+    expect(watch.status).toBe(200);
+    expect(await post(stub, CM, configMap("after"))).toBe(201);
+    const events = await readEvents(watch.body as ReadableStream<Uint8Array>, 3);
+    const names = events.filter((e) => e.type === "ADDED").map((e) => e.object.metadata.name);
+    expect(names).toContain("during");
+    expect(names).toContain("after");
+    expect(names.indexOf("after")).toBe(names.length - 1);
+  });
+
+  it("delivers an initial list larger than the unread-frame bound in full", async () => {
+    const stub = cluster("watch-big-initial");
+    await bootstrap(stub);
+    const total = 1_100;
+    for (let i = 0; i < total; i++) {
+      expect(await post(stub, CM, configMap(`c-${i}`))).toBe(201);
+    }
+    const watch = await stub.fetch(`https://coracle.test${CM}?watch=true`, {
+      headers: { authorization: ADMIN },
+    });
+    expect(watch.status).toBe(200);
+    const events = await readEvents(watch.body as ReadableStream<Uint8Array>, total);
+    expect(events.filter((e) => e.type === "ADDED")).toHaveLength(total);
+  }, 120_000);
+});

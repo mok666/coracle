@@ -273,6 +273,22 @@ fn rv_in(v: &Value) -> Option<u64> {
     v["metadata"]["resourceVersion"].as_str()?.parse().ok()
 }
 
+/// RV a successful write answered with. A `202` deletion that is only accepted reports
+/// it in `details.resourceVersion`; only a completed deletion's `Status` carries none.
+fn write_rv(status: u16, v: &Value) -> Option<u64> {
+    if let Some(rv) = rv_in(v) {
+        return Some(rv);
+    }
+    if let Some(rv) = v["details"]["resourceVersion"].as_str() {
+        return rv.parse().ok();
+    }
+    assert!(
+        status == 200 && v["kind"] == "Status" && v["status"] == "Success",
+        "a successful write must report its resourceVersion: {status} {v}"
+    );
+    None
+}
+
 impl Script<'_> {
     #[allow(clippy::too_many_arguments)]
     async fn call(
@@ -311,7 +327,7 @@ impl Script<'_> {
         }
         let mutating = method != Method::GET;
         if mutating && (200..300).contains(&status) {
-            if let Some(rv) = rv_in(&body) {
+            if let Some(rv) = write_rv(status, &body) {
                 self.write_rvs.push(rv);
             }
         }
@@ -427,7 +443,9 @@ impl Script<'_> {
             };
             match w.poll(wait).await {
                 Polled::Frame(f) => out.push(f),
-                Polled::Timeout | Polled::End => break,
+                Polled::Timeout => break,
+                // No Watch in the script sets `timeoutSeconds`: the server must keep it open.
+                Polled::End => panic!("[{}] {label}: the watch ended after {out:?}", self.t.name()),
             }
         }
         assert!(
@@ -845,7 +863,28 @@ async fn run_script(t: &mut Target) -> (Vec<Step>, Vec<u64>) {
     let resumed = s
         .frames("resumed history (c1 ADDED, MODIFIED x2)", &mut wr, 3)
         .await;
-    assert_eq!(resumed[0]["type"], "ADDED");
+    let history: Vec<(&str, &str)> = resumed
+        .iter()
+        .map(|f| {
+            (
+                f["type"].as_str().unwrap_or_default(),
+                f["object"]["metadata"]["name"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        history,
+        [("ADDED", "c1"), ("MODIFIED", "c1"), ("MODIFIED", "c1")],
+        "{resumed:?}"
+    );
+    let rvs: Vec<u64> = resumed
+        .iter()
+        .map(|f| rv_in(&f["object"]).expect("watch event carries an RV"))
+        .collect();
+    assert!(
+        rvs.windows(2).all(|w| w[0] < w[1]),
+        "resumed history is in RV order: {rvs:?}"
+    );
     drop(wr);
 
     // ---- Scenario 3: Finalizer + facet abort() + durable intent + GC convergence -----
@@ -1043,6 +1082,18 @@ async fn run_script(t: &mut Target) -> (Vec<Step>, Vec<u64>) {
         405,
     )
     .await;
+    let resp =
+        s.t.request(&s.http, Method::DELETE, "/api/v1/nodes/node-1")
+            .header("Authorization", format!("Bearer {ADMIN}"))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(
+        resp.headers().get("allow").and_then(|v| v.to_str().ok()),
+        Some("GET, HEAD, PUT, PATCH"),
+        "[{}] 405 names the allowed methods",
+        s.t.name()
+    );
     s.patch(
         "unsupported patch type -> 415",
         "/api/v1/namespaces/default/configmaps/c1",
@@ -1103,13 +1154,15 @@ async fn workerd_scenarios_1_to_5_red_team_and_facet_faults() {
         after["rows"], before["rows"],
         "abort() preserves the facet SQLite"
     );
-    assert_ne!(
-        after["booted_at"], before["booted_at"],
-        "abort() restarts the facet"
+    // The old instance had validated several writes; a restarted one has validated
+    // only the recovery's own (millisecond clocks cannot tell two instances apart).
+    assert!(
+        before["eval_count"].as_u64().unwrap() > 1,
+        "the facet served writes before abort(): {before}"
     );
     assert_eq!(
         after["eval_count"], 1,
-        "fresh facet starts from clean linear memory"
+        "abort() restarts the facet from clean linear memory"
     );
     let state: Value = t
         .admin(&http, Method::GET, "state")

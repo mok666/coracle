@@ -37,7 +37,13 @@ flowchart LR
 | Rust stable と `wasm32-unknown-unknown` | `rust-version` 1.89 以上 | `coracle-wasm` と `coracle-local`(Scenario 6 の Adapter 2 側) |
 | `wrangler` | `package-lock.json` の版(4.173) | `workerd` の起動。Cloudflare のアカウントは要らない |
 
-Windows では既定の GNU ツールチェインだと `rusqlite` が通りません。MSVC のツールチェインを使い、`CORACLE_CARGO_TOOLCHAIN=stable-x86_64-pc-windows-msvc` を渡します。
+Windows では既定の GNU ツールチェインだと `rusqlite` が通りません。wasm のビルドと手順 5 の `cargo test` の両方を MSVC のツールチェインで回します。いちばん簡単なのは、作業ツリーで一度だけ次を打って、この作業ツリーの既定を MSVC にすることです。
+
+```powershell
+rustup override set stable-x86_64-pc-windows-msvc
+```
+
+override を使わない場合は、`npm run build:wasm` に環境変数 `CORACLE_CARGO_TOOLCHAIN=stable-x86_64-pc-windows-msvc` を渡し、手順 5 では `cargo +stable-x86_64-pc-windows-msvc test …` と打ちます。
 
 ## 手順
 
@@ -96,12 +102,14 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
   cargo test -p coracle-local --test dual_adapter -- --nocapture --test-threads 1
 ```
 
+`wrangler dev` の準備ができたかは、`curl -fsS http://127.0.0.1:8787/healthz` が 200 で `ok` を返すかで見ます。
+
 | テスト | 中身 |
 |---|---|
 | `workerd_scenarios_1_to_5_red_team_and_facet_faults` | workerd だけで Scenario 1〜5、Red Team、Facet の abort と再起動、親の再起動、Namespace の連鎖削除を流し、各段の期待値を確かめる |
 | `scenario_6_dual_adapter_equivalence` | 同じ台本を workerd と Standalone(`wasmtime`)で流し、状態コード、応答の本文、Watch のフレームが一字一句同じであること、書き込みの `resourceVersion` が厳格に増えることを確かめる |
 
-通ると `Scenario 6: 97 steps identical on workerd (Cloudflare DO/Facets) and standalone (wasmtime); 19 writes, final RV 32` が出ます。`CORACLE_WORKERD_URL` が無いと 2 件とも通知を出して飛ばします。
+通ると `Scenario 6: 97 steps identical on workerd (Cloudflare DO/Facets) and standalone (wasmtime); 20 writes, final RV 32` が出ます。`CORACLE_WORKERD_URL` が無いと 2 件とも通知を出して飛ばします。
 
 ## 試験用の管理 API
 

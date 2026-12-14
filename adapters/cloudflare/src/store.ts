@@ -12,8 +12,10 @@ export const RETRY_BASE_MS = 1_000;
 /** Retry backoff ceiling. */
 export const RETRY_MAX_MS = 60_000;
 
-export function backoff(attempts: number): number {
-  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(attempts, 16));
+/** Retry delay after `failures` consecutive failures (1 s, 2 s, 4 s, ... up to 60 s). */
+export function backoff(failures: number): number {
+  const exp = Math.min(Math.max(failures - 1, 0), 16);
+  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** exp);
 }
 
 export function migrate(sql: SqlStorage): void {
@@ -159,11 +161,20 @@ export function applyEffects(sql: SqlStorage, fx: Effects, now: number): void {
     sql.exec("DELETE FROM pending_intents");
   }
   for (const op of fx.facet_ops) {
+    // A facet's queue is delivered in order, so a new entry behind a backed-off head
+    // waits for the head's retry time (served by the `(ns, seq)` index).
+    const head = sql
+      .exec<{ attempts: number; next_attempt_at: number }>(
+        "SELECT attempts, next_attempt_at FROM outbox WHERE ns = ? ORDER BY seq LIMIT 1",
+        op.ns,
+      )
+      .toArray()[0];
     sql.exec(
-      "INSERT INTO outbox (ns, op, attempts, next_attempt_at) VALUES (?, ?, 0, ?)",
+      "INSERT INTO outbox (ns, op, attempts, next_attempt_at) VALUES (?, ?, ?, ?)",
       op.ns,
       JSON.stringify(op),
-      now,
+      head?.attempts ?? 0,
+      Math.max(now, head?.next_attempt_at ?? now),
     );
     switch (op.op) {
       case "ensure":

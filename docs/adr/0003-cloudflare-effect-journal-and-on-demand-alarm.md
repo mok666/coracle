@@ -21,11 +21,13 @@ Phase 1c では、Adapter 2(Standalone)と同じ `wasm32` バイナリで Adapte
 | 共有の HTTP 境界 `coracle-api` | I/O の無いクレートに `dispatch` を置き、ルーティング、Bearer 認証、wire、Patch、DeleteOptions、Watch の射影、有界の Watch 履歴を持たせる。Adapter 2 の `axum` は fallback 1 つからこれを呼び、Adapter 1 は同じ物を wasm の中で呼ぶ |
 | 親ランタイムの効果ジャーナル | `coracle-wasm` に `coracle_parent_eval` を足す。ポートは書き込みを記録するだけの実装(`JournalStore`、`MirrorFacets`、`StreamWatchBus`、`HostClock`)で、1 回の評価ごとに `Effects`(RV、Cluster SQLite への書き込み、未完了の意図、Facet への操作、Watch のフレーム)を返す。import は 0 のまま |
 | 1 トランザクションで書く | TS 殻は `Effects` を `transactionSync` で Cluster SQLite と outbox に書いてから応答する。親が覚えた時点で書き込みは確定し、読みは親から返す |
-| outbox による子への配送 | Facet ごとに直列に配り、失敗は 1 秒から 60 秒までの backoff で再送する。子は配られた行を guest で検証してから、`rv` が下がらない条件付きの upsert で書く。再送しても同じ状態になる(冪等) |
+| outbox による子への配送 | Facet ごとに直列(FIFO)に配り、失敗は 1 秒から倍々に 60 秒までの backoff で再送する。backoff 中の先頭より後ろの行は、新しい書き込みも含めて先頭の再送時刻まで待つ。子は配られた行を guest で検証してから、`rv` が下がらない条件付きの upsert で書く。再送しても同じ状態になる(冪等) |
+| 配送前の保険の alarm | `transactionSync` の直後に await を挟まず `setAlarm(now + 1 秒)` を出す。DO の書き込みの合体(write coalescing)で、outbox の行と alarm が 1 つの書き込みとして確定してから最初の RPC が出る。配送の途中で親が止まっても、この alarm が配送を再開する。期限内に配り終えれば、そのあとの `rearm()` が外す |
 | オンデマンド alarm を 1 本 | 次の期限を `min(Lease の最短期限, 未完了の意図の次の再送, outbox の次の再送)` で求め、`setAlarm` は 1 本だけ張る。何も残っていなければ張らず、張ってあれば消す。Lease を更新するたびに期限が後ろへ動く(デッドマン・スイッチ)。期限は列のインデックス(`objects_lease_expiry`、`pending_intents (state, next_retry_at)`、`outbox (next_attempt_at)`)で引き、全表を走査しない |
 | 掃いた時刻で Lease を数える | alarm の期限には、最後に controllers が回った時刻より後に切れた Lease を数える。期限切れから alarm が鳴るまでの間に要求が来て alarm を張り直しても、まだ掃いていない Lease が期限に残るので、alarm は外れない |
 | `abort()` からの再起動 | alarm は abort 済みの Facet を `get()` で起こし、応えたら `facet_recover` を流して、その Facet 宛ての意図を再送する |
-| Watch | Chunked の Watch と、`acceptWebSocket` による Hibernation 対応の WebSocket の Watch を持つ。WebSocket は attachment に Watch の位置と仕様を持ち、DO が起き直したら復元する。位置が保持している履歴より古ければ 410 を送って閉じる |
+| Watch | Chunked の Watch と、`acceptWebSocket` による Hibernation 対応の WebSocket の Watch を持つ。殻は wasm が Watch を登録した直後、await を挟まずに自分の側にも登録するので、並行した書き込みのフレームは必ず初期リストの後に届く。Chunked の初期リストはクライアントが読む分だけ順に出し、未読の上限(1,024)はそのあとのライブのフレームにだけ掛ける。WebSocket は attachment に Watch の位置と仕様を持ち、DO が起き直したら復元する。セレクタで落ちたイベントでも位置は進め、attachment に書く。位置が保持している履歴より古ければ 410 を送って閉じる |
+| 検証 | 配送の経路(確定、RPC、応答の確認、alarm の張り直し、親の停止、分断)を `spec/tla/CoracleOutboxAlarm.tla` で TLC にかける。安全性は「Facet は確定した書き込みの先頭からの列だけを持つ」「親が手を離した時点で未配送があれば alarm が張られている」、活性は「いずれ全部配られ、alarm は外れたままになる」。TS 殻の実装は workerd のテスト(`test/workers`)で同じ規約を確かめる |
 
 ## Consequences
 
