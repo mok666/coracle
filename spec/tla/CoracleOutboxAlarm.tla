@@ -17,7 +17,12 @@
 (*   RpcFail     the RPC fails: back off, the alarm retries                *)
 (*   Rearm       one alarm at the next deadline, or none at all            *)
 (*   AlarmFire   the alarm resumes delivery                                *)
+(*   Throw       a run throws: the alarm handler catches it and re-arms    *)
 (*   Stop        the Parent loses its memory                               *)
+(*   AlarmLost   the platform gives up on an alarm whose handler crashed   *)
+(*               PlatformRetries times in a row                            *)
+(*   Wake        the DO wakes up (any request): the constructor re-plans   *)
+(*               a missing alarm from the durable deadlines                *)
 (*                                                                         *)
 (* Writes are numbered 1..c in commit order; the facet holds the prefix    *)
 (* 1..f, the outbox holds a+1..c.                                          *)
@@ -28,7 +33,9 @@ EXTENDS Naturals
 CONSTANTS
     MaxWrites,      \* Writes the Parent commits
     MaxStops,       \* Parent stops (memory loss)
-    MaxFails        \* RPC failures besides a partition
+    MaxFails,       \* RPC failures besides a partition
+    MaxThrows,      \* Runs that throw (caught by the alarm handler)
+    PlatformRetries \* Consecutive crashed alarm runs after which the platform drops it
 
 VARIABLES
     c,              \* durable: writes committed by the Parent
@@ -39,9 +46,14 @@ VARIABLES
     batch,          \* Parent memory: last write of the in-flight batch
     partitioned,    \* the facet is unreachable
     stops,
-    fails
+    fails,
+    throws,
+    byAlarm,        \* Parent memory: the current run is the alarm handler
+    streak,         \* durable (platform): consecutive crashed alarm runs
+    lost            \* the platform dropped the alarm
 
-vars == <<c, a, f, alarm, pc, batch, partitioned, stops, fails>>
+vars == <<c, a, f, alarm, pc, batch, partitioned, stops, fails, throws, byAlarm, streak, lost>>
+aux == <<throws, byAlarm, streak, lost>>
 
 Max(x, y) == IF x >= y THEN x ELSE y
 
@@ -52,6 +64,7 @@ Init ==
     /\ batch = 0
     /\ partitioned \in BOOLEAN
     /\ stops = 0 /\ fails = 0
+    /\ throws = 0 /\ byAlarm = FALSE /\ streak = 0 /\ lost = FALSE
 
 TypeOK ==
     /\ c \in 0..MaxWrites /\ a \in 0..MaxWrites /\ f \in 0..MaxWrites
@@ -60,6 +73,8 @@ TypeOK ==
     /\ batch \in 0..MaxWrites
     /\ partitioned \in BOOLEAN
     /\ stops \in 0..MaxStops /\ fails \in 0..MaxFails
+    /\ throws \in 0..MaxThrows /\ byAlarm \in BOOLEAN
+    /\ streak \in 0..MaxStops /\ lost \in BOOLEAN
 
 \* A request commits a write. The outbox rows and the safety-net alarm are one atomic
 \* write (no await between transactionSync and setAlarm). Delivery starts if idle.
@@ -68,7 +83,7 @@ Commit ==
     /\ c' = c + 1
     /\ alarm' = TRUE
     /\ pc' = IF pc = "idle" THEN "deliver" ELSE pc
-    /\ UNCHANGED <<a, f, batch, partitioned, stops, fails>>
+    /\ UNCHANGED <<a, f, batch, partitioned, stops, fails, aux>>
 
 \* deliverNow(): the head batch of the outbox, or nothing left to deliver.
 StartRpc ==
@@ -76,7 +91,7 @@ StartRpc ==
     /\ IF a < c
           THEN pc' = "rpc" /\ batch' = c
           ELSE pc' = "rearm" /\ batch' = batch
-    /\ UNCHANGED <<c, a, f, alarm, partitioned, stops, fails>>
+    /\ UNCHANGED <<c, a, f, alarm, partitioned, stops, fails, aux>>
 
 \* The facet applies the batch; RV-guarded upserts make a replay a no-op.
 RpcApplied ==
@@ -84,27 +99,29 @@ RpcApplied ==
     /\ ~partitioned
     /\ f' = Max(f, batch)
     /\ pc' = "ack"
-    /\ UNCHANGED <<c, a, alarm, batch, partitioned, stops, fails>>
+    /\ UNCHANGED <<c, a, alarm, batch, partitioned, stops, fails, aux>>
 
 Ack ==
     /\ pc = "ack"
     /\ a' = Max(a, batch)
     /\ pc' = "deliver"
-    /\ UNCHANGED <<c, f, alarm, batch, partitioned, stops, fails>>
+    /\ UNCHANGED <<c, f, alarm, batch, partitioned, stops, fails, aux>>
 
 RpcFail ==
     /\ pc = "rpc"
     /\ \/ partitioned /\ fails' = fails
        \/ fails < MaxFails /\ fails' = fails + 1
     /\ pc' = "rearm"
-    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, stops>>
+    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, stops, aux>>
 
 \* rearm(): exactly one alarm while anything is undelivered, none otherwise.
 Rearm ==
     /\ pc = "rearm"
     /\ alarm' = (a < c)
     /\ pc' = "idle"
-    /\ UNCHANGED <<c, a, f, batch, partitioned, stops, fails>>
+    /\ byAlarm' = FALSE
+    /\ streak' = 0
+    /\ UNCHANGED <<c, a, f, batch, partitioned, stops, fails, throws, lost>>
 
 \* The alarm handler runs; the alarm stays set until the handler re-plans it
 \* (a handler that stops is retried by the platform).
@@ -112,29 +129,65 @@ AlarmFire ==
     /\ pc = "idle"
     /\ alarm
     /\ pc' = "deliver"
-    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, stops, fails>>
+    /\ byAlarm' = TRUE
+    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, stops, fails, throws, streak, lost>>
 
+\* A run throws (e.g. a facet dump fails while the runtime is rebuilt). The alarm
+\* handler catches it and re-arms with backoff; a request's commit had armed already.
+Throw ==
+    /\ throws < MaxThrows
+    /\ pc /= "idle"
+    /\ throws' = throws + 1
+    /\ alarm' = (alarm \/ a < c)
+    /\ pc' = "idle"
+    /\ byAlarm' = FALSE
+    /\ streak' = 0
+    /\ UNCHANGED <<c, a, f, batch, partitioned, stops, fails, lost>>
+
+\* The Parent crashes mid-run (no handler code runs). A crashed alarm run counts
+\* towards the platform's retry limit.
 Stop ==
     /\ stops < MaxStops
     /\ pc /= "idle"
     /\ stops' = stops + 1
     /\ pc' = "idle"
-    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, fails>>
+    /\ byAlarm' = FALSE
+    /\ streak' = IF byAlarm THEN streak + 1 ELSE streak
+    /\ UNCHANGED <<c, a, f, alarm, batch, partitioned, fails, throws, lost>>
+
+AlarmLost ==
+    /\ pc = "idle"
+    /\ alarm
+    /\ streak >= PlatformRetries
+    /\ alarm' = FALSE
+    /\ lost' = TRUE
+    /\ streak' = 0
+    /\ UNCHANGED <<c, a, f, pc, batch, partitioned, stops, fails, throws, byAlarm>>
+
+\* The constructor of the next DO instance (any request) re-plans a missing alarm.
+Wake ==
+    /\ pc = "idle"
+    /\ lost
+    /\ alarm' = (a < c)
+    /\ lost' = FALSE
+    /\ UNCHANGED <<c, a, f, pc, batch, partitioned, stops, fails, throws, byAlarm, streak>>
 
 Heal ==
     /\ partitioned
     /\ partitioned' = FALSE
-    /\ UNCHANGED <<c, a, f, alarm, pc, batch, stops, fails>>
+    /\ UNCHANGED <<c, a, f, alarm, pc, batch, stops, fails, aux>>
 
 Next ==
     \/ Commit \/ StartRpc \/ RpcApplied \/ Ack \/ RpcFail
-    \/ Rearm \/ AlarmFire \/ Stop \/ Heal
+    \/ Rearm \/ AlarmFire \/ Throw \/ Stop \/ AlarmLost \/ Wake \/ Heal
 
 Spec ==
     /\ Init
     /\ [][Next]_vars
     /\ WF_vars(StartRpc) /\ WF_vars(RpcApplied) /\ WF_vars(Ack) /\ WF_vars(RpcFail)
     /\ WF_vars(Rearm) /\ WF_vars(AlarmFire) /\ WF_vars(Heal)
+    \* Assumption: a DO whose alarm the platform dropped is eventually woken again.
+    /\ WF_vars(Wake)
 
 ----------------------------------------------------------------------------
 (* Safety *)
@@ -144,9 +197,10 @@ Spec ==
 \* only applied writes leave the outbox.
 P3_OutboxPrefix == a <= f /\ f <= c
 
-\* Whenever the Parent has no work in memory, an undelivered write has an alarm:
-\* no stop can strand the outbox.
-P3_NoStrandedOutbox == (pc = "idle" /\ a < c) => alarm
+\* Every undelivered write is covered by an alarm, unless the platform dropped it
+\* after repeated crashes; then the next wake-up re-plans it. No stop and no thrown
+\* run strands the outbox.
+P3_NoStrandedOutbox == (a < c) => (alarm \/ lost)
 
 ----------------------------------------------------------------------------
 (* Liveness *)

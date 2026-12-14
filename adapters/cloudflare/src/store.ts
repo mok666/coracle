@@ -219,6 +219,11 @@ export function applyEffects(sql: SqlStorage, fx: Effects, now: number): void {
            ON CONFLICT(ns) DO UPDATE SET alive = 0, abort_count = abort_count + 1`,
           op.ns,
         );
+        // The alarm probes the aborted facet (restart from its SQLite) shortly after.
+        sql.exec(
+          "INSERT OR IGNORE INTO meta_kv (key, value) VALUES ('facet_probe_at', ?)",
+          now + RETRY_BASE_MS,
+        );
         break;
       case "recover":
         sql.exec(
@@ -226,6 +231,9 @@ export function applyEffects(sql: SqlStorage, fx: Effects, now: number): void {
            ON CONFLICT(ns) DO UPDATE SET alive = 1`,
           op.ns,
         );
+        if (sql.exec("SELECT 1 FROM facets WHERE alive = 0 LIMIT 1").toArray().length === 0) {
+          sql.exec("DELETE FROM meta_kv WHERE key IN ('facet_probe_at', 'facet_probe_failures')");
+        }
         break;
       case "drop":
         sql.exec("DELETE FROM facets WHERE ns = ?", op.ns);
@@ -257,6 +265,30 @@ export function deferPendingIntents(sql: SqlStorage, now: number): void {
  * - the next delivery attempt of an undelivered outbox entry.
  * Each MIN is answered from an index.
  */
+function metaValue(sql: SqlStorage, key: string): number | null {
+  return (
+    sql.exec<{ value: number }>("SELECT value FROM meta_kv WHERE key = ?", key).toArray()[0]
+      ?.value ?? null
+  );
+}
+
+/**
+ * After the alarm probed the aborted facets: none left clears the probe, otherwise the
+ * next probe backs off (1 s, 2 s, ... 60 s).
+ */
+export function scheduleFacetProbe(sql: SqlStorage, now: number, stillDown: number): void {
+  if (stillDown === 0) {
+    sql.exec("DELETE FROM meta_kv WHERE key IN ('facet_probe_at', 'facet_probe_failures')");
+    return;
+  }
+  const failures = (metaValue(sql, "facet_probe_failures") ?? 0) + 1;
+  sql.exec(
+    "INSERT OR REPLACE INTO meta_kv (key, value) VALUES ('facet_probe_failures', ?), ('facet_probe_at', ?)",
+    failures,
+    now + backoff(failures),
+  );
+}
+
 /**
  * Records that the controllers have run at `now`: every Lease that had expired by then
  * has been handled (its Node marked NotReady), so it no longer arms the alarm.
@@ -287,11 +319,15 @@ export function nextDeadline(sql: SqlStorage): number | null {
   const outbox = sql
     .exec<{ t: number | null }>("SELECT MIN(next_attempt_at) AS t FROM outbox")
     .one().t;
+  // An aborted facet is probed (and recovered) by the alarm, with backoff.
+  const down = sql.exec("SELECT 1 FROM facets WHERE alive = 0 LIMIT 1").toArray().length > 0;
+  const probe = down ? (metaValue(sql, "facet_probe_at") ?? 0) : null;
   const candidates = [
     // A Lease is valid while `now <= expiry`: the controllers must run just after it.
     lease === null ? null : lease + 1,
     intent,
     outbox,
+    probe,
   ].filter((t): t is number => t !== null);
   return candidates.length === 0 ? null : Math.min(...candidates);
 }

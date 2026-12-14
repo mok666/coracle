@@ -273,20 +273,23 @@ fn rv_in(v: &Value) -> Option<u64> {
     v["metadata"]["resourceVersion"].as_str()?.parse().ok()
 }
 
-/// RV a successful write answered with. A `202` deletion that is only accepted reports
-/// it in `details.resourceVersion`; only a completed deletion's `Status` carries none.
-fn write_rv(status: u16, v: &Value) -> Option<u64> {
-    if let Some(rv) = rv_in(v) {
-        return Some(rv);
+/// RV a successful write answered with (every write must report one):
+/// - `202` (deletion accepted, finalizers pending): `details.resourceVersion`,
+/// - a completed deletion's `Status` (`Success`): none, and only for `DELETE`,
+/// - anything else: `metadata.resourceVersion`.
+fn write_rv(method: &Method, status: u16, v: &Value) -> Option<u64> {
+    let parsed = |rv: &Value| -> u64 {
+        rv.as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("a successful write must report a numeric RV: {status} {v}"))
+    };
+    if status == 202 {
+        return Some(parsed(&v["details"]["resourceVersion"]));
     }
-    if let Some(rv) = v["details"]["resourceVersion"].as_str() {
-        return rv.parse().ok();
+    if *method == Method::DELETE && v["kind"] == "Status" && v["status"] == "Success" {
+        return None;
     }
-    assert!(
-        status == 200 && v["kind"] == "Status" && v["status"] == "Success",
-        "a successful write must report its resourceVersion: {status} {v}"
-    );
-    None
+    Some(parsed(&v["metadata"]["resourceVersion"]))
 }
 
 impl Script<'_> {
@@ -327,7 +330,7 @@ impl Script<'_> {
         }
         let mutating = method != Method::GET;
         if mutating && (200..300).contains(&status) {
-            if let Some(rv) = write_rv(status, &body) {
+            if let Some(rv) = write_rv(&method, status, &body) {
                 self.write_rvs.push(rv);
             }
         }
