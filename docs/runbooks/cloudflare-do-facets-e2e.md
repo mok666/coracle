@@ -124,6 +124,7 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
 | `GET state` | RV、outbox と未完了の意図の数、Facet の生死、alarm、次の期限 |
 | `POST facets/{ns}/abort`、`recover` | `ctx.facets.abort()` と、そのあとの再起動 |
 | `POST facets/{ns}/partition?on=` | 親から Facet への配送を止める・戻す |
+| `POST facets/{ns}/stall?on=` | 親から Facet への RPC を、失敗させずに止めたままにする・放す |
 | `GET facets/{ns}/stats`、`rows` | Facet の起動時刻と評価の回数、SQLite の行 |
 
 `controllers` が `manual` のときは、親は台本が `tick` を呼ぶまで Lease の失効もスケジューリングも進めません。Scenario 6 はこの形で 2 アダプタを同じ歩調で進めます。

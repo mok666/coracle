@@ -42,6 +42,15 @@ async function bootstrap(stub: Stub) {
   ).toBe(201);
 }
 
+async function admin(stub: Stub, path: string) {
+  const resp = await stub.fetch(`https://coracle.test/_coracle/admin/${path}`, {
+    method: "POST",
+    headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
+  });
+  await resp.arrayBuffer();
+  expect(resp.status).toBe(200);
+}
+
 function configMap(name: string) {
   return { apiVersion: "v1", kind: "ConfigMap", metadata: { name }, data: { k: "v" } };
 }
@@ -99,6 +108,40 @@ describe("chunked Watch", () => {
     });
     expect(watch.status).toBe(200);
     expect(await watch.text()).toBe("");
+  });
+
+  it("ends a chunked Watch at its deadline even if its timer has not run yet", async () => {
+    const stub = cluster("watch-deadline");
+    await bootstrap(stub);
+    expect(await post(stub, CM, configMap("early"))).toBe(201);
+    const watch = await stub.fetch(`https://coracle.test${CM}?watch=true&timeoutSeconds=30`, {
+      headers: { authorization: ADMIN },
+    });
+    expect(watch.status).toBe(200);
+    // The runtime clock passes the deadline long before the 30 s wall-clock timer.
+    await admin(stub, "clock/advance?ms=31000");
+    expect(await post(stub, CM, configMap("late"))).toBe(201);
+    const text = await watch.text();
+    expect(text).not.toContain('"late"');
+  });
+
+  it("answers a write in one namespace while another namespace's facet hangs", async () => {
+    const stub = cluster("watch-stalled-facet");
+    await bootstrap(stub);
+    expect(
+      await post(stub, "/api/v1/namespaces", {
+        apiVersion: "v1",
+        kind: "Namespace",
+        metadata: { name: "other" },
+      }),
+    ).toBe(201);
+    await admin(stub, "facets/default/stall?on=true");
+    // This write's own delivery hangs, so its answer waits ...
+    const stuck = post(stub, CM, configMap("stuck"));
+    // ... but a committed write elsewhere is answered at once.
+    expect(await post(stub, "/api/v1/namespaces/other/configmaps", configMap("free"))).toBe(201);
+    await admin(stub, "facets/default/stall?on=false");
+    expect(await stuck).toBe(201);
   });
 
   it("delivers an initial list larger than the unread-frame bound in full", async () => {
