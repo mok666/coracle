@@ -134,7 +134,9 @@ describe("on-demand alarm()", () => {
     expect(await admin(stub, "state")).toMatchObject({ pending_intents: 1 });
     expect(await alarmAt(stub)).not.toBeNull();
 
-    // The alarm restarts the aborted facet (its SQLite was kept) and replays the intent.
+    // Once its probe is due (1 s), the alarm restarts the aborted facet (its SQLite was
+    // kept) and replays the intent.
+    await admin(stub, "clock/advance?ms=1000");
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect((await call(stub, "GET", "/api/v1/namespaces/default/pods/p", ADMIN)).status).toBe(404);
     expect(await admin(stub, "state")).toMatchObject({ pending_intents: 0, outbox: 0 });
@@ -157,6 +159,31 @@ describe("on-demand alarm()", () => {
     expect(up.facets).toContainEqual({ ns: "default", alive: 1, abort_count: 1 });
     expect(up).toMatchObject({ next_deadline: null });
     expect(await alarmAt(stub)).toBeNull();
+  });
+
+  it("(3d) each aborted facet backs off on its own", async () => {
+    const stub = cluster("alarm-probe-backoff");
+    await bootstrap(stub);
+    await admin(stub, "facets/default/partition?on=true");
+    await admin(stub, "facets/default/abort");
+    // default's probes fail while it is partitioned: 1 s, then 2 s, then 4 s ...
+    for (const wait of [1_000, 2_000]) {
+      await admin(stub, `clock/advance?ms=${wait}`);
+      expect(await runDurableObjectAlarm(stub)).toBe(true);
+    }
+    const st = await admin(stub, "state");
+    expect((st.next_deadline as number) - (st.now as number)).toBe(4_000);
+
+    // A facet aborted now starts its own backoff at 1 s, not default's 4 s.
+    await admin(stub, "facets/kube-node-lease/abort");
+    const both = await admin(stub, "state");
+    expect((both.next_deadline as number) - (both.now as number)).toBe(1_000);
+    await admin(stub, "clock/advance?ms=1000");
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    const after = await admin(stub, "state");
+    expect(after.facets).toContainEqual({ ns: "kube-node-lease", alive: 1, abort_count: 1 });
+    expect(after.facets).toContainEqual({ ns: "default", alive: 0, abort_count: 1 });
+    expect((after.next_deadline as number) - (after.now as number)).toBe(3_000);
   });
 
   it("(3b) undelivered facet writes are retried with backoff, then the alarm is cleared", async () => {

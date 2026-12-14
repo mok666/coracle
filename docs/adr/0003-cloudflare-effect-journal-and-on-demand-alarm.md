@@ -24,7 +24,8 @@ Phase 1c では、Adapter 2(Standalone)と同じ `wasm32` バイナリで Adapte
 | outbox による子への配送 | Facet ごとに直列(FIFO)に配り、失敗は 1 秒から倍々に 60 秒までの backoff で再送する。backoff 中の先頭より後ろの行は、新しい書き込みも含めて先頭の再送時刻まで待つ。子は配られた行を guest で検証してから、`rv` が下がらない条件付きの upsert で書く。再送しても同じ状態になる(冪等) |
 | 確定と同時に張る alarm | `transactionSync` の直後に await を挟まず、確定した期限(Lease の期限、意図、outbox、止まった Facet の再試行)と、配送中なら `now + 1 秒` の保険のうち早い方へ alarm を前倒しする。DO の書き込みの合体(write coalescing)で、確定した中身と alarm が 1 つの書き込みになってから、RPC が出たり親が止まったりする。期限内に配り終えれば、そのあとの `rearm()` が正確な時刻へ張り直す |
 | alarm の失敗 | alarm の処理が例外を出したら自分で捕まえ、backoff を付けて alarm を張り直す(プラットフォームの再試行の上限に任せない)。処理の途中で落ち続けてプラットフォームが alarm を捨てた場合も、次に DO が起きたとき(どの要求でも)コンストラクタが持続した期限から alarm を張り直す |
-| 止まった Facet の再試行 | auto モードでは、`abort()` した Facet を 1 秒後から倍々の backoff で alarm が `get()` で起こしに行く。ほかに期限が無くても alarm は残り、戻れば外れる |
+| 止まった Facet の再試行 | auto モードでは、`abort()` した Facet を 1 秒後から倍々(1 秒、2 秒、4 秒、最大 60 秒)の backoff で alarm が `get()` で起こしに行く。再試行の時刻と回数は Facet ごとに `facets` の行に持ち(`facets_probe` インデックス)、時刻が来た Facet だけを起こす。ほかに期限が無くても alarm は残り、戻れば外れる |
+| Watch の期限 | alarm はコントローラーを回す前に、期限を過ぎた Watch を閉じる。送る時にも期限を見て、過ぎていれば送らずに閉じる |
 | オンデマンド alarm を 1 本 | 次の期限を `min(Lease の最短期限, 未完了の意図の次の再送, outbox の次の再送)` で求め、`setAlarm` は 1 本だけ張る。何も残っていなければ張らず、張ってあれば消す。Lease を更新するたびに期限が後ろへ動く(デッドマン・スイッチ)。期限は列のインデックス(`objects_lease_expiry`、`pending_intents (state, next_retry_at)`、`outbox (next_attempt_at)`)で引き、全表を走査しない |
 | 掃いた時刻で Lease を数える | alarm の期限には、最後に controllers が回った時刻より後に切れた Lease を数える。期限切れから alarm が鳴るまでの間に要求が来て alarm を張り直しても、まだ掃いていない Lease が期限に残るので、alarm は外れない |
 | `abort()` からの再起動 | alarm は abort 済みの Facet を `get()` で起こし、応えたら `facet_recover` を流して、その Facet 宛ての意図を再送する |
@@ -45,6 +46,7 @@ Phase 1c では、Adapter 2(Standalone)と同じ `wasm32` バイナリで Adapte
 - 子 Facet の SQLite は親の書き込みを後から追う写しになる。親が正で、子は outbox が空になった時点で追いつく。
 - Pod 削除の猶予期限は core に無いので、alarm の期限にはまだ入れていない。
 - 親のランタイムは、全 Facet の SQLite の写し(dump)を読めてから起動する。ある Facet の dump が失敗し続けると、親全体が起動できない。`ctx.facets` の子は親と同じ場所で動き、dump はその場の SQLite を読むだけなので、失敗し続けるのは同じ DO の保存域の故障に当たる。Adapter 2 も Facet の SQLite を開けなければ起動しない。障害を当の Namespace に閉じ込める(その Namespace だけ 503 にして、あとから読み込む)形は Phase 2 で扱う。
+- Namespace の削除で Facet の保存域を消す(`ctx.facets.delete()`)のは outbox 経由で、親が Namespace を消して DELETED を出したあとになる。Adapter 2 は Facet の SQLite を消してから Namespace を消す。消す処理は同じ場所の呼び出しで、親の写しが正なので API から古い行は見えず、同じ名前の後継の Namespace への書き込みより前に FIFO で届く。二段にする(消えたことを殻が知らせてから Namespace を消す)と、空の Namespace の削除が Adapter 2 では即時、Cloudflare では Terminating になって Scenario 6 の等価が崩れるため、Phase 2 で core の側の二段の削除と合わせて扱う。
 - outbox の行は、put の object の JSON を `row_json` 列にそのまま持ち、操作の JSON の中へ入れ直さない。入れ直すとエスケープが一段増え、DO SQLite の 1 行の上限に先に当たるため。
 
 ## Alternatives Considered
