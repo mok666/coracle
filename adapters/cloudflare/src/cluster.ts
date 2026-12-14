@@ -29,12 +29,13 @@ import {
   applyEffects,
   backoff,
   decodeOutboxOp,
+  deferFacetProbe,
   deferPendingIntents,
+  dueFacetProbes,
   markLeasesSwept,
   migrate,
   nextDeadline,
   readSnapshot,
-  scheduleFacetProbe,
 } from "./store";
 
 const DEFAULT_MAX_BODY_BYTES = 3 * 1024 * 1024;
@@ -465,22 +466,17 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
    * does, so Scenario 6 stays deterministic.)
    */
   private async restartAbortedFacets(): Promise<void> {
-    const down = this.sql
-      .exec<{ ns: string }>("SELECT ns FROM facets WHERE alive = 0 ORDER BY ns")
-      .toArray();
-    for (const { ns } of down) {
+    // Only facets whose own probe is due; each backs off independently.
+    for (const ns of dueFacetProbes(this.sql, this.now())) {
       try {
         this.assertReachable(ns);
         await this.facet(ns).ensure();
       } catch {
+        deferFacetProbe(this.sql, ns, this.now());
         continue;
       }
       await this.exec({ op: "facet_recover", now_ms: this.now(), ns });
     }
-    const stillDown = this.sql
-      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM facets WHERE alive = 0")
-      .one().n;
-    scheduleFacetProbe(this.sql, this.now(), stillDown);
   }
 
   /** Test hook: a partitioned facet's RPCs fail (simulated network/RPC failure). */
@@ -557,15 +553,11 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
 
   private async runAlarm(): Promise<void> {
     await this.runtime();
+    // Watches past their `timeoutSeconds` end before the controllers commit anything.
+    this.closeExpiredStreams();
     if (this.controllers() === "auto") {
       await this.restartAbortedFacets();
       await this.tick();
-    }
-    const now = this.now();
-    for (const [id, deadline] of this.deadlines) {
-      if (deadline <= now) {
-        this.closeStream(id);
-      }
     }
     await this.deliverAll(false);
     await this.rearm();
@@ -618,9 +610,24 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  private closeExpiredStreams(): void {
+    const now = this.now();
+    for (const [id, deadline] of this.deadlines) {
+      if (deadline <= now) {
+        this.closeStream(id);
+      }
+    }
+  }
+
   private send(id: number, frame: unknown): void {
     const s = this.streams.get(id);
     if (!s) {
+      return;
+    }
+    const deadline = this.deadlines.get(id);
+    if (deadline !== undefined && deadline <= this.now()) {
+      // Past `timeoutSeconds`: the Watch ends instead of carrying newer events.
+      this.closeStream(id);
       return;
     }
     const text = JSON.stringify(frame);

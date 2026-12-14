@@ -52,9 +52,11 @@ export function migrate(sql: SqlStorage): void {
     CREATE TABLE IF NOT EXISTS facets (
       ns TEXT PRIMARY KEY,
       alive INTEGER NOT NULL,
-      abort_count INTEGER NOT NULL
+      abort_count INTEGER NOT NULL,
+      -- An aborted facet's own next restart probe, and its failed probes so far.
+      probe_at INTEGER,
+      probe_failures INTEGER NOT NULL DEFAULT 0
     );
-    CREATE INDEX IF NOT EXISTS facets_down ON facets (alive) WHERE alive = 0;
     CREATE TABLE IF NOT EXISTS outbox (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       ns TEXT NOT NULL,
@@ -67,6 +69,17 @@ export function migrate(sql: SqlStorage): void {
     CREATE INDEX IF NOT EXISTS outbox_due ON outbox (next_attempt_at);
     CREATE INDEX IF NOT EXISTS outbox_by_ns ON outbox (ns, seq);
   `);
+  for (const [col, def] of [
+    ["probe_at", "INTEGER"],
+    ["probe_failures", "INTEGER NOT NULL DEFAULT 0"],
+  ] as const) {
+    const have = sql.exec<{ name: string }>("PRAGMA table_info(facets)").toArray();
+    if (!have.some((c) => c.name === col)) {
+      sql.exec(`ALTER TABLE facets ADD COLUMN ${col} ${def}`);
+    }
+  }
+  sql.exec("DROP INDEX IF EXISTS facets_down");
+  sql.exec("CREATE INDEX IF NOT EXISTS facets_probe ON facets (probe_at) WHERE alive = 0");
   // Stores created before row_json existed gain the column (their rows keep the old form).
   const cols = sql.exec<{ name: string }>("PRAGMA table_info(outbox)").toArray();
   if (!cols.some((c) => c.name === "row_json")) {
@@ -214,26 +227,23 @@ export function applyEffects(sql: SqlStorage, fx: Effects, now: number): void {
         sql.exec("INSERT OR IGNORE INTO facets (ns, alive, abort_count) VALUES (?, 1, 0)", op.ns);
         break;
       case "abort":
+        // The alarm probes the aborted facet (restart from its SQLite) 1 s later, with
+        // its own backoff from there.
         sql.exec(
-          `INSERT INTO facets (ns, alive, abort_count) VALUES (?, 0, 1)
-           ON CONFLICT(ns) DO UPDATE SET alive = 0, abort_count = abort_count + 1`,
+          `INSERT INTO facets (ns, alive, abort_count, probe_at, probe_failures)
+           VALUES (?, 0, 1, ?, 0)
+           ON CONFLICT(ns) DO UPDATE SET alive = 0, abort_count = abort_count + 1,
+             probe_at = excluded.probe_at, probe_failures = 0`,
           op.ns,
-        );
-        // The alarm probes the aborted facet (restart from its SQLite) shortly after.
-        sql.exec(
-          "INSERT OR IGNORE INTO meta_kv (key, value) VALUES ('facet_probe_at', ?)",
           now + RETRY_BASE_MS,
         );
         break;
       case "recover":
         sql.exec(
           `INSERT INTO facets (ns, alive, abort_count) VALUES (?, 1, 0)
-           ON CONFLICT(ns) DO UPDATE SET alive = 1`,
+           ON CONFLICT(ns) DO UPDATE SET alive = 1, probe_at = NULL, probe_failures = 0`,
           op.ns,
         );
-        if (sql.exec("SELECT 1 FROM facets WHERE alive = 0 LIMIT 1").toArray().length === 0) {
-          sql.exec("DELETE FROM meta_kv WHERE key IN ('facet_probe_at', 'facet_probe_failures')");
-        }
         break;
       case "drop":
         sql.exec("DELETE FROM facets WHERE ns = ?", op.ns);
@@ -265,27 +275,28 @@ export function deferPendingIntents(sql: SqlStorage, now: number): void {
  * - the next delivery attempt of an undelivered outbox entry.
  * Each MIN is answered from an index.
  */
-function metaValue(sql: SqlStorage, key: string): number | null {
-  return (
-    sql.exec<{ value: number }>("SELECT value FROM meta_kv WHERE key = ?", key).toArray()[0]
-      ?.value ?? null
-  );
+/** Aborted facets whose restart probe is due (served by the `facets_probe` index). */
+export function dueFacetProbes(sql: SqlStorage, now: number): string[] {
+  return sql
+    .exec<{ ns: string }>(
+      "SELECT ns FROM facets WHERE alive = 0 AND probe_at <= ? ORDER BY ns",
+      now,
+    )
+    .toArray()
+    .map((r) => r.ns);
 }
 
-/**
- * After the alarm probed the aborted facets: none left clears the probe, otherwise the
- * next probe backs off (1 s, 2 s, ... 60 s).
- */
-export function scheduleFacetProbe(sql: SqlStorage, now: number, stillDown: number): void {
-  if (stillDown === 0) {
-    sql.exec("DELETE FROM meta_kv WHERE key IN ('facet_probe_at', 'facet_probe_failures')");
-    return;
-  }
-  const failures = (metaValue(sql, "facet_probe_failures") ?? 0) + 1;
+/** A facet's probe failed: its next one backs off (1 s, 2 s, 4 s, ... 60 s). */
+export function deferFacetProbe(sql: SqlStorage, ns: string, now: number): void {
+  const failures =
+    (sql.exec<{ n: number }>("SELECT probe_failures AS n FROM facets WHERE ns = ?", ns).toArray()[0]
+      ?.n ?? 0) + 1;
   sql.exec(
-    "INSERT OR REPLACE INTO meta_kv (key, value) VALUES ('facet_probe_failures', ?), ('facet_probe_at', ?)",
+    "UPDATE facets SET probe_failures = ?, probe_at = ? WHERE ns = ?",
     failures,
-    now + backoff(failures),
+    // The first probe already waited 1 s: failures continue the doubling from there.
+    now + backoff(failures + 1),
+    ns,
   );
 }
 
@@ -319,9 +330,10 @@ export function nextDeadline(sql: SqlStorage): number | null {
   const outbox = sql
     .exec<{ t: number | null }>("SELECT MIN(next_attempt_at) AS t FROM outbox")
     .one().t;
-  // An aborted facet is probed (and recovered) by the alarm, with backoff.
-  const down = sql.exec("SELECT 1 FROM facets WHERE alive = 0 LIMIT 1").toArray().length > 0;
-  const probe = down ? (metaValue(sql, "facet_probe_at") ?? 0) : null;
+  // Each aborted facet is probed (and recovered) by the alarm on its own backoff.
+  const probe = sql
+    .exec<{ t: number | null }>("SELECT MIN(probe_at) AS t FROM facets WHERE alive = 0")
+    .one().t;
   const candidates = [
     // A Lease is valid while `now <= expiry`: the controllers must run just after it.
     lease === null ? null : lease + 1,
