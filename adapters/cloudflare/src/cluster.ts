@@ -700,14 +700,21 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       if (deadline !== null) {
         this.deadlines.set(out.stream, deadline);
       }
-      for (const f of out.initial) {
-        server.send(JSON.stringify(f));
+      if (deadline !== null && deadline <= now) {
+        // Already past `timeoutSeconds` (e.g. 0): the Watch ends without any frame.
+        this.closeStream(out.stream);
+      } else {
+        for (const f of out.initial) {
+          server.send(JSON.stringify(f));
+        }
       }
       return new Response(null, { status: 101, webSocket: client });
     }
+    // Already past `timeoutSeconds` (e.g. 0): the Watch ends without any frame.
+    const expired = out.timeout_secs === 0;
     const stream: ChunkedStream = {
       kind: "chunked",
-      initial: out.initial,
+      initial: expired ? [] : out.initial,
       next: 0,
       live: [],
       ended: false,
@@ -716,6 +723,9 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       intervals: [],
     };
     this.streams.set(out.stream, stream);
+    if (expired) {
+      this.closeStream(out.stream);
+    }
     const id = out.stream;
     const readable = new ReadableStream<Uint8Array>(
       {
