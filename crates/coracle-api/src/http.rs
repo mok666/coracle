@@ -79,6 +79,8 @@ pub enum ApiOutcome {
     Text { status: u16, body: &'static str },
     /// A Watch stream: the adapter sends `initial`, then streams `stream`'s projections.
     Watch(Box<WatchStart>),
+    /// `405 Method Not Allowed`: the adapter sends `body` with an `Allow: {allow}` header.
+    NotAllowed { allow: &'static str, body: Value },
 }
 
 impl ApiOutcome {
@@ -88,6 +90,7 @@ impl ApiOutcome {
         match self {
             Self::Json { status, .. } | Self::Text { status, .. } => *status,
             Self::Watch(_) => 200,
+            Self::NotAllowed { .. } => 405,
         }
     }
 
@@ -314,11 +317,14 @@ where
     };
     // Later keys win, like a `HashMap` query extractor.
     let q: HashMap<String, String> = pairs.into_iter().collect();
-    let not_allowed = || {
-        ApiOutcome::error(&HttpError::method_not_allowed(format!(
+    // RFC 9110 §15.5.6: a 405 names the methods the resource does support.
+    let not_allowed = |allow: &'static str| ApiOutcome::NotAllowed {
+        allow,
+        body: HttpError::method_not_allowed(format!(
             "the server does not allow method {} on this resource",
             req.method
-        )))
+        ))
+        .to_status(),
     };
     match route {
         Route::Health => match method {
@@ -326,30 +332,34 @@ where
                 status: 200,
                 body: "ok",
             },
-            _ => not_allowed(),
+            _ => not_allowed("GET, HEAD"),
         },
         Route::Discovery(d) => match method {
             "GET" => ApiOutcome::from_result(handle_discovery(cp, auth, info, req, d)),
-            _ => not_allowed(),
+            _ => not_allowed("GET, HEAD"),
         },
         Route::AllNamespaces { def } => match method {
             "GET" => handle_list_or_watch(cp, auth, req, def, None, &q),
-            _ => not_allowed(),
+            _ => not_allowed("GET, HEAD"),
         },
         Route::Collection { def, ns } => match method {
             "GET" => handle_list_or_watch(cp, auth, req, def, ns, &q),
             "POST" => ApiOutcome::from_result(handle_create(cp, auth, req, def, ns)),
-            _ => not_allowed(),
+            _ => not_allowed("GET, HEAD, POST"),
         },
-        Route::Item { def, ns, name, sub } => match method {
-            "GET" => ApiOutcome::from_result(handle_get(cp, auth, req, def, ns, name)),
-            "PUT" => ApiOutcome::from_result(handle_put(cp, auth, req, def, ns, name, sub)),
-            "PATCH" => ApiOutcome::from_result(handle_patch(cp, auth, req, def, ns, name, sub)),
-            "DELETE" if sub.is_none() && def.verbs.contains(&"delete") => {
-                ApiOutcome::from_result(handle_delete(cp, auth, req, def, ns, name))
+        Route::Item { def, ns, name, sub } => {
+            let deletable = sub.is_none() && def.verbs.contains(&"delete");
+            match method {
+                "GET" => ApiOutcome::from_result(handle_get(cp, auth, req, def, ns, name)),
+                "PUT" => ApiOutcome::from_result(handle_put(cp, auth, req, def, ns, name, sub)),
+                "PATCH" => ApiOutcome::from_result(handle_patch(cp, auth, req, def, ns, name, sub)),
+                "DELETE" if deletable => {
+                    ApiOutcome::from_result(handle_delete(cp, auth, req, def, ns, name))
+                }
+                _ if deletable => not_allowed("GET, HEAD, PUT, PATCH, DELETE"),
+                _ => not_allowed("GET, HEAD, PUT, PATCH"),
             }
-            _ => not_allowed(),
-        },
+        }
     }
 }
 
@@ -979,7 +989,7 @@ where
             return start_watch(cp, caller, d, ns, params).map(|w| ApiOutcome::Watch(Box::new(w)));
         }
         let rv_match = non_empty(q, "resourceVersionMatch");
-        check_list_rv(params.rv, rv_match.as_deref(), cp.store().current_rv())?;
+        // Authorize (inside `list`) before any answer that reveals the current RV.
         let list = cp.list(
             &caller,
             d.kind,
@@ -987,6 +997,7 @@ where
             params.field_selector.as_deref(),
             params.label_selector.as_deref(),
         )?;
+        check_list_rv(params.rv, rv_match.as_deref(), cp.store().current_rv())?;
         Ok(ApiOutcome::Json {
             status: 200,
             body: encode_list(d, &list.items, list.resource_version),

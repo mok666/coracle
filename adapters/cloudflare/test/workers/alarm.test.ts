@@ -156,15 +156,31 @@ describe("on-demand alarm()", () => {
     expect((await call(stub, "GET", "/api/v1/namespaces/default/configmaps/c", ADMIN)).status).toBe(
       200,
     );
-    expect(await admin(stub, "state")).toMatchObject({ outbox: 1 });
-    const firstRetry = await alarmAt(stub);
-    expect(firstRetry).not.toBeNull();
+    // The first failed delivery is retried 1 s later (runtime clock).
+    const first = await admin(stub, "state");
+    expect(first).toMatchObject({ outbox: 1 });
+    expect((first.next_deadline as number) - (first.now as number)).toBe(1_000);
+    expect(await alarmAt(stub)).not.toBeNull();
 
-    // Still partitioned: the retry fails and backs off further.
+    // Still partitioned: each failed retry doubles the wait.
     await admin(stub, "clock/advance?ms=60000");
     expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect(await admin(stub, "state")).toMatchObject({ outbox: 1 });
+    const second = await admin(stub, "state");
+    expect(second).toMatchObject({ outbox: 1 });
+    expect((second.next_deadline as number) - (second.now as number)).toBe(2_000);
     expect(await alarmAt(stub)).not.toBeNull();
+
+    // A new write to the same facet does not jump the backed-off queue head.
+    const cm2 = await call(stub, "POST", "/api/v1/namespaces/default/configmaps", ADMIN, {
+      apiVersion: "v1",
+      kind: "ConfigMap",
+      metadata: { name: "c2" },
+      data: { k: "v" },
+    });
+    expect(cm2.status).toBe(201);
+    const third = await admin(stub, "state");
+    expect(third).toMatchObject({ outbox: 2 });
+    expect((third.next_deadline as number) - (third.now as number)).toBe(2_000);
 
     // Healed: the next alarm delivers the write to the facet's own SQLite and disarms.
     await admin(stub, "facets/default/partition?on=false");
@@ -174,7 +190,9 @@ describe("on-demand alarm()", () => {
     const rows = await stub.fetch("https://coracle.test/_coracle/admin/facets/default/rows", {
       headers: { "x-coracle-admin": env.CORACLE_ADMIN_TOKEN ?? "" },
     });
-    expect(((await rows.json()) as string[]).some((r) => r.includes('"c"'))).toBe(true);
+    const stored = (await rows.json()) as string[];
+    expect(stored.some((r) => r.includes('"c"'))).toBe(true);
+    expect(stored.some((r) => r.includes('"c2"'))).toBe(true);
     expect(await alarmAt(stub)).toBeNull();
   });
 });

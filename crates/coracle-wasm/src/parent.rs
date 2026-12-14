@@ -596,6 +596,11 @@ pub enum HttpOutcome {
         allow_bookmarks: bool,
         spec: WatchStreamSpec,
     },
+    /// `405` with the `Allow` header value.
+    NotAllowed {
+        allow: String,
+        body: Value,
+    },
 }
 
 /// Response to the shell.
@@ -783,8 +788,11 @@ impl ParentRuntime {
         let fresh = core::mem::take(&mut self.cp.watch_bus_mut().fresh);
         if !fresh.is_empty() {
             for (id, stream) in &mut self.streams {
+                let before = stream.cursor().value();
                 let frames: Vec<Value> = fresh.iter().filter_map(|ev| stream.forward(ev)).collect();
-                if !frames.is_empty() {
+                // Events a selector filters out still advance the cursor: report it, so a
+                // hibernated WebSocket Watch resumes from where it really is.
+                if !frames.is_empty() || stream.cursor().value() != before {
                     effects.frames.push(StreamFrames {
                         stream: *id,
                         frames,
@@ -814,6 +822,10 @@ impl ParentRuntime {
                 body_b64,
                 stream,
             } => {
+                if self.streams.contains_key(&stream) {
+                    // A reused id would silently take over a live (restored) Watch.
+                    return Err(invalid("watch stream id is already in use"));
+                }
                 self.observe_clock(now_ms);
                 let authorization = authorization_b64.as_deref().map(b64).transpose()?;
                 let body = b64(&body_b64)?;
@@ -831,6 +843,10 @@ impl ParentRuntime {
                         ApiOutcome::Text { status, body } => HttpOutcome::Text {
                             status,
                             body: body.to_owned(),
+                        },
+                        ApiOutcome::NotAllowed { allow, body } => HttpOutcome::NotAllowed {
+                            allow: allow.to_owned(),
+                            body,
                         },
                         ApiOutcome::Watch(start) => {
                             let spec = start.stream.spec();
@@ -1075,6 +1091,61 @@ mod tests {
                 ..Effects::default()
             }
         );
+    }
+
+    #[test]
+    fn watch_ids_are_unique_and_filtered_events_still_advance_the_cursor() {
+        let mut slot = ParentSlot::new();
+        init(&mut slot);
+        let admin = "admin-token-0123456789";
+        http(
+            &mut slot,
+            "POST",
+            "/api/v1/namespaces",
+            admin,
+            &json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"default"}}),
+            0,
+        );
+        let (watch, _) = http(
+            &mut slot,
+            "GET",
+            "/api/v1/namespaces/default/configmaps?watch=true",
+            admin,
+            &Value::Null,
+            3,
+        );
+        assert!(matches!(watch, HttpOutcome::Watch { stream: 3, .. }));
+
+        // A Pod write is not a ConfigMap event, yet the Watch's cursor moves past it.
+        let (_, fx) = http(
+            &mut slot,
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            admin,
+            &json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"p1"},
+                    "spec":{"containers":[{"name":"c","image":"busybox"}]}}),
+            0,
+        );
+        let rv = fx.rv.unwrap();
+        assert!(
+            matches!(&fx.frames[..], [StreamFrames { stream: 3, frames, cursor, close: false }]
+                if frames.is_empty() && *cursor == rv),
+            "{:?}",
+            fx.frames
+        );
+
+        // A request carrying a live Watch's id is refused instead of replacing it.
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let cmd = json!({
+            "op": "http", "now_ms": 2_000, "method": "GET",
+            "path": "/api/v1/namespaces/default/pods", "query": "watch=true",
+            "authorization_b64": b64(format!("Bearer {admin}").as_bytes()),
+            "content_type": null, "body_b64": "", "stream": 3,
+        });
+        assert!(matches!(
+            slot.eval_json(cmd.to_string().as_bytes()),
+            ParentResponse::Error { message, .. } if message.contains("already in use")
+        ));
     }
 
     #[test]

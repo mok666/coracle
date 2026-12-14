@@ -56,6 +56,7 @@ export interface WatchStreamSpec {
 export type HttpOutcome =
   | { kind: "json"; status: number; body: unknown }
   | { kind: "text"; status: number; body: string }
+  | { kind: "not_allowed"; allow: string; body: unknown }
   | {
       kind: "watch";
       stream: number;
