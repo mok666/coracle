@@ -237,12 +237,22 @@ fn load_verified(dir: &Path, names: &[String]) -> Result<TlsMaterial, String> {
             .build()
             .map_err(|e| format!("cannot build a certificate verifier: {e}"))?;
     let now = UnixTime::now();
+    let leaf_cert = webpki::EndEntityCert::try_from(leaf)
+        .map_err(|e| format!("invalid server certificate: {e}"))?;
     for name in names {
-        // A wildcard SAN (`*.example.com`) is not a name a client connects to: check it
-        // with a concrete host it must cover, so a valid set is not re-minted (with a
-        // new CA) on every restart.
+        // A wildcard SAN (`*.example.com`) is not a name a client connects to: the
+        // certificate must list that very wildcard, and a concrete host it covers must
+        // verify. The host alone proves nothing, as a certificate may name just that host.
         let probe = match name.strip_prefix("*.") {
-            Some(parent) => format!("coracle-wildcard-probe.{parent}"),
+            Some(parent) => {
+                if !leaf_cert
+                    .valid_dns_names()
+                    .any(|san| san.eq_ignore_ascii_case(name))
+                {
+                    return Err(format!("the server certificate does not list {name}"));
+                }
+                format!("coracle-wildcard-probe.{parent}")
+            }
             None => name.clone(),
         };
         let server_name =
@@ -417,6 +427,28 @@ mod tests {
         let plain = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
         ensure_self_signed(plain.path(), ip, &[]).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(load_verified(&material_dir(plain.path()), &required_names(ip, &sans)).is_err());
+    }
+
+    #[test]
+    fn a_certificate_naming_only_the_probe_host_does_not_pass_for_the_wildcard() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap_or_else(|e| unreachable!("{e}"));
+        let probe_host = ["coracle-wildcard-probe.coracle.example".to_owned()];
+        let first =
+            ensure_self_signed(dir.path(), ip, &probe_host).unwrap_or_else(|e| unreachable!("{e}"));
+        let wildcard = ["*.coracle.example".to_owned()];
+        let names = required_names(ip, &wildcard);
+        let Err(reason) = load_verified(&material_dir(dir.path()), &names) else {
+            unreachable!("the probe host is not the wildcard")
+        };
+        assert!(reason.contains("does not list"), "{reason}");
+        // It is re-minted with the wildcard, and that set is then reused.
+        let second =
+            ensure_self_signed(dir.path(), ip, &wildcard).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_ne!(first.ca_pem, second.ca_pem);
+        // DNS names compare case-insensitively.
+        let upper = ["*.Coracle.Example".to_owned()];
+        assert!(load_verified(&material_dir(dir.path()), &required_names(ip, &upper)).is_ok());
     }
 
     #[test]

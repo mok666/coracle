@@ -1,7 +1,7 @@
 ---
 title: Cloudflare DO/Facets アダプタ workerd E2E 手順書
 status: current
-updated: 2026-12-14
+updated: 2026-12-23
 sources:
   - docs/plans/0001-coracle-mvp-control-plane.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
@@ -109,7 +109,7 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
 | `workerd_scenarios_1_to_5_red_team_and_facet_faults` | workerd だけで Scenario 1〜5、Red Team、Facet の abort と再起動、親の再起動、Namespace の連鎖削除を流し、各段の期待値を確かめる |
 | `scenario_6_dual_adapter_equivalence` | 同じ台本を workerd と Standalone(`wasmtime`)で流し、状態コード、応答の本文、Watch のフレームが一字一句同じであること、書き込みの `resourceVersion` が厳格に増えることを確かめる |
 
-通ると `Scenario 6: 97 steps identical on workerd (Cloudflare DO/Facets) and standalone (wasmtime); 20 writes, final RV 32` が出ます。`CORACLE_WORKERD_URL` が無いと 2 件とも通知を出して飛ばします。
+通ると `Scenario 6: 104 steps identical on workerd (Cloudflare DO/Facets) and standalone (wasmtime); 24 writes, final RV 36` が出ます。`CORACLE_WORKERD_URL` が無いと 2 件とも通知を出して飛ばします。
 
 ## 試験用の管理 API
 
@@ -133,10 +133,31 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
 
 | 項目 | 状況 |
 |---|---|
-| 実エッジでの実 kubelet E2E | 未実施。Phase 1c の CI は手元の `workerd` までで、実 kubelet の E2E は Adapter 2 の `kubelet-e2e` ジョブで流している |
+| 実エッジでの実 kubelet E2E | 未実施(Phase 2b)。CI は手元の `workerd` までで、実 kubelet の E2E は Adapter 2 の `kubelet-e2e` ジョブで流している |
 | Pod の `binding` サブリソース | 両アダプタとも無い。スケジューラが中で bind する |
-| Pod 削除の猶予期限による alarm | core に猶予期限の概念が無いので、alarm の期限は Lease、未完了の意図、outbox の 3 つから求める |
-| WebSocket の Watch の定期 bookmark | 出さない。Chunked の Watch は出す |
+| Pod 削除の猶予期限による alarm | core に猶予期限の概念が無いので、alarm の期限は Lease、未完了の意図、outbox の 3 つから求める。Phase 2b で足す |
+| WebSocket の Watch の定期 bookmark | 購読している種別と Namespace に書き込みがあり、前に RV を送ってから 30 秒以上たっていれば出す(ADR 0003)。範囲外の書き込みだけのときや、書き込みが無い間は出さない。Chunked の Watch は 30 秒ごとに出す |
+| 旧版へ戻したときの CSINode の注釈 | Phase 2a より前の版は `metadata.annotations` を保存せず、更新で消す。次の節の手順で控える |
+
+## 旧版へ戻すときの CSINode 注釈の保全
+
+Worker を Phase 2a より前の版へ戻す前に、[Standalone の手順書](standalone-kubelet-e2e.md#旧版へ戻すときのcsinode注釈の保全)と同じスクリプトで注釈を控えます。手順と規則は同じで、違うのは接続先と認証だけです。
+
+```bash
+export CORACLE_SERVER=https://<Worker のホスト名>
+unset CORACLE_CA_FILE                   # 公開の証明書なので、システムの CA で検証する
+export ADMIN_TOKEN                      # CORACLE_TOKENS に登録した system:masters のトークン
+BACKUP=csinode-annotations.$(date +%Y%m%d-%H%M%S).json
+
+# kubelet を止めてから控える。「BACKUP OK」が出なければ、旧版をデプロイしない
+hack/csinode-annotations.sh backup "$BACKUP" && echo "BACKUP OK"
+
+# 新しい版をデプロイし直した後、kubelet を起動する前に書き戻し、もう一度実行して確かめる
+hack/csinode-annotations.sh restore "$BACKUP" && echo "RESTORE OK"
+hack/csinode-annotations.sh restore "$BACKUP" && echo "VERIFIED"
+```
+
+`ADMIN_TOKEN` に入れるのは Kubernetes API の管理者トークンです。試験用の管理 API の鍵 `CORACLE_ADMIN_TOKEN` とは別の物です。Standalone の `coracle-data/tls/ca.crt` は Cloudflare 側には無いので指定しません。
 
 ## トラブルシュート
 

@@ -54,8 +54,10 @@ Coracle enforces seven core invariants (**P1–P7**) across five complementary v
 - **Phase 0 (Current)**: OSS/CNCF foundation, architecture diagrams, thin-map Plan (`0001`), initial ADRs (`0001`, `0002`), and TLA+ protocol specification.
 - **Phase 1a**: `coracle-core` & `coracle-wasm` pure Rust workspace (`wasm32` + native), `stateright` models, Kani harnesses, and `proptest` invariants.
 - **Phase 1b**: Standalone Isolated Runtime adapter (`coracle-local`: native Parent Supervisor + `wasmtime` Child Facets + `facets/<name>.sqlite` + deterministic `abort()` fault injection) + real `kubelet` single-node E2E (Scenarios 1–5).
-- **Phase 1c**: Cloudflare Workers + Durable Objects + Facets adapter (`adapters/cloudflare`) running the exact same `wasm32` binary + `workerd` & live edge real-`kubelet` E2E + Dual-Adapter equivalence (Scenario 6).
-- **Phase 2**: Outbound reverse tunnel for `kubectl logs` / `exec` / `port-forward`, CRDs, Deployment/ReplicaSet controllers, and dogfooding in `lab v2`.
+- **Phase 1c**: Cloudflare Workers + Durable Objects + Facets adapter (`adapters/cloudflare`) running the exact same `wasm32` binary + `workerd` E2E + Dual-Adapter equivalence (Scenario 6).
+- **Phase 2a**: Hardening of the reviewed core, security, Standalone, verification and E2E findings, plus the design decisions for Node incarnations and `Ready` ownership (ADR `0004`) and for vClusters and regional clusters (ADR `0005`).
+- **Phase 2b**: Per-Namespace isolation of Child Facet load failures, Pod deletion grace deadlines, Node incarnations, vClusters & regional clusters, and the live edge real-`kubelet` E2E.
+- **Phase 2c**: Outbound reverse tunnel for `kubectl logs` / `exec` / `port-forward`, CRDs, Deployment/ReplicaSet controllers, and dogfooding in `lab v2`.
 
 ## Documentation
 

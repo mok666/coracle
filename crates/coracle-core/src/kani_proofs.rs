@@ -11,7 +11,9 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::{parse_pair_borrowed, visit_selector_clauses, FieldSelector, LabelSelector};
+use crate::selector::{
+    clause_end, parse_pair_borrowed, visit_selector_clauses, FieldSelector, LabelSelector,
+};
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -82,7 +84,7 @@ fn proof_p5_anonymous_always_denied() {
     };
 
     let res_idx: u8 = kani::any();
-    kani::assume(res_idx < 9);
+    kani::assume(res_idx < 10);
     let resource = match res_idx {
         0 => ResourceKind::Namespace,
         1 => ResourceKind::Node,
@@ -92,7 +94,8 @@ fn proof_p5_anonymous_always_denied() {
         5 => ResourceKind::ConfigMap,
         6 => ResourceKind::Secret,
         7 => ResourceKind::Service,
-        _ => ResourceKind::ServiceAccount,
+        8 => ResourceKind::ServiceAccount,
+        _ => ResourceKind::CsiNode,
     };
 
     let is_discovery: bool = kani::any();
@@ -185,15 +188,36 @@ fn check_selector_visitor(input: &str, expected: Option<usize>) {
 /// `LabelSelector::parse` splits multi-clause selectors correctly: two accepted clauses
 /// with empty values (`a=,a=`) and with `!=` / `==` next to multi-byte UTF-8 scalars
 /// (`\u{65e5}!=a,\u{e9}==b`), and rejects an empty trailing clause. The per-clause
-/// operator parsing over *symbolic* bytes is proven by `proof_p6_selectors_panic_free`;
-/// a symbolic multi-clause buffer exhausted the CI runner's memory, so the clause
-/// splitting is pinned on concrete inputs here.
+/// operator parsing over *symbolic* bytes is proven by `proof_p6_selectors_panic_free`,
+/// the split over *symbolic* bytes by `proof_p6_selector_clause_split_symbolic`. Their
+/// composition, multi-byte scalars and the rejected trailing clause are pinned on
+/// concrete inputs here.
 #[kani::proof]
 #[kani::unwind(16)]
 fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
     check_selector_visitor("a=,a=", Some(2));
     check_selector_visitor("\u{65e5}!=a,\u{e9}==b", Some(2));
     check_selector_visitor("a=b,", None);
+}
+
+/// P6: The clause split over *fully symbolic* bytes and start: a clause never contains a
+/// `,`, ends only at a `,` or at the end of the input, and stays in bounds. Applied from
+/// 0 and then behind each `,`, it therefore yields exactly the comma-separated clauses.
+///
+/// Only the index arithmetic is under proof here. Slicing a `str` at symbolic positions
+/// (the whole visitor on a symbolic buffer) does not fit the CI runner's memory and time.
+#[kani::proof]
+#[kani::unwind(10)]
+fn proof_p6_selector_clause_split_symbolic() {
+    let bytes: [u8; 8] = kani::any();
+    let start: usize = kani::any();
+    kani::assume(start <= bytes.len());
+    let end = clause_end(&bytes, start);
+    assert!(start <= end && end <= bytes.len());
+    assert!(end == bytes.len() || bytes[end] == b',');
+    let inside: usize = kani::any();
+    kani::assume(start <= inside && inside < end);
+    assert!(bytes[inside] != b',');
 }
 
 /// Checks one input through both public selector parsers: panic-free, every stored

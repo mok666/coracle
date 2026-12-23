@@ -1033,6 +1033,12 @@ impl Harness {
                 )
                 .await;
             assert_eq!(still["status"]["phase"], "Terminating", "{}", self.ctx());
+            // The Child Facet goes first; only then is the Namespace's Finalizer awaited.
+            assert!(
+                !self.facet_file(ns).exists(),
+                "{} facet sqlite outlived its drained namespace",
+                self.ctx()
+            );
             let body = self
                 .expect_status(
                     patch(
@@ -1059,12 +1065,7 @@ impl Harness {
         )
         .await;
         assert!(
-            !self
-                .dir
-                .path()
-                .join("facets")
-                .join("ns-gamma.sqlite")
-                .exists(),
+            !self.facet_file(ns).exists(),
             "{} gamma facet sqlite survived the cascade",
             self.ctx()
         );
@@ -1073,6 +1074,11 @@ impl Harness {
         assert!(current >= self.model.max_rv);
         self.model.max_rv = current;
         self.ns_cascades += 1;
+    }
+
+    fn facet_file(&self, ns: &str) -> std::path::PathBuf {
+        let facets = self.dir.path().join("facets");
+        facets.join(format!("ns-{ns}.sqlite"))
     }
 
     async fn op_restart(&mut self) {
@@ -1276,8 +1282,10 @@ async fn run_seed(seed: u64, steps: usize) {
         pending_burst: None,
         lag_verified: 0,
     };
-    // Force every chaos class at least once, then random.
-    let forced = [9usize, 10, 11, 12, 14, 15, 16, 17, 13, 8];
+    // Every 20th step is forced, the rest are random. The classes a full run must have
+    // exercised (asserted below) come first, so FULL_COVERAGE_STEPS reaches all of them.
+    let forced = [9usize, 10, 11, 12, 15, 17, 14, 16, 13, 8];
+    const { assert!(FULL_COVERAGE_STEPS >= 6 * 20) };
     for step in 0..steps {
         h.step = step;
         let op = if step % 20 == 19 {

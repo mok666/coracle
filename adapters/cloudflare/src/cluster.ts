@@ -59,6 +59,11 @@ interface WsAttachment {
   spec: WatchStreamSpec;
   /** Absolute `timeoutSeconds` deadline (epoch ms), if any. */
   deadline: number | null;
+  /**
+   * When this client last received a resourceVersion: an event or a BOOKMARK (epoch ms).
+   * Absent on a connection opened before this field existed, which survives a deploy.
+   */
+  rv_sent_at?: number;
 }
 
 interface ExecResult {
@@ -645,12 +650,43 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       if (s.kind === "ws") {
         const att = s.ws.deserializeAttachment() as WsAttachment | null;
         if (att) {
-          s.ws.serializeAttachment({ ...att, spec: { ...att.spec, cursor: sf.cursor } });
+          const now = this.now();
+          let sentAt = att.rv_sent_at;
+          if (sf.frames.length > 0) {
+            sentAt = now;
+          } else if (sf.in_scope && sentAt === undefined) {
+            // Not on a commit elsewhere: it would decide when the first BOOKMARK is due.
+            sentAt = now;
+          } else if (
+            sf.in_scope &&
+            att.spec.allow_bookmarks &&
+            sentAt !== undefined &&
+            now - sentAt >= BOOKMARK_INTERVAL_MS
+          ) {
+            // The resourceVersion only moves on commits, so a periodic BOOKMARK needs no
+            // timer or alarm (either would keep the DO from hibernating): a commit of the
+            // watched kind and namespace that the selector filtered out sends it. Commits
+            // elsewhere never do, so the frame's timing says nothing about them.
+            this.sendBookmark(sf.stream);
+            sentAt = now;
+          }
+          s.ws.serializeAttachment({
+            ...att,
+            spec: { ...att.spec, cursor: sf.cursor },
+            rv_sent_at: sentAt,
+          });
         }
       }
       if (sf.close) {
         this.closeStream(sf.stream);
       }
+    }
+  }
+
+  private sendBookmark(id: number): void {
+    const resp = this.guest?.parent({ op: "watch_bookmark", stream: id });
+    if (resp?.status === "ok" && resp.frame !== null) {
+      this.send(id, resp.frame);
     }
   }
 
@@ -752,7 +788,12 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server, ["watch"]);
-      const att: WsAttachment = { stream: out.stream, spec: out.spec, deadline };
+      const att: WsAttachment = {
+        stream: out.stream,
+        spec: out.spec,
+        deadline,
+        rv_sent_at: now,
+      };
       server.serializeAttachment(att);
       this.streams.set(out.stream, { kind: "ws", ws: server });
       if (deadline !== null) {
@@ -833,14 +874,7 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
       this.deadlines.set(out.stream, now + out.timeout_secs * 1000);
     }
     if (out.allow_bookmarks) {
-      stream.intervals.push(
-        setInterval(() => {
-          const frame = this.guest?.parent({ op: "watch_bookmark", stream: out.stream });
-          if (frame?.status === "ok" && frame.frame !== null) {
-            this.send(out.stream, frame.frame);
-          }
-        }, BOOKMARK_INTERVAL_MS),
-      );
+      stream.intervals.push(setInterval(() => this.sendBookmark(out.stream), BOOKMARK_INTERVAL_MS));
     }
     return new Response(readable, { headers: { "content-type": "application/json" } });
   }

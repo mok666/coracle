@@ -315,7 +315,7 @@ where
                 && heartbeat_may_mark_ready(caller, &lease.meta.name)
                 && is_lease_valid(self.clock.now_millis(), lease).unwrap_or(false)
             {
-                self.mark_node_ready(&lease.meta.name)?;
+                self.mark_node_ready_after_heartbeat(&lease.meta.name);
             }
         }
 
@@ -692,6 +692,22 @@ where
             .retain(|f| !removing.contains(f.as_str()));
         pod.meta.resource_version = next_rv;
 
+        // Releasing the last Finalizer of a terminating Pod needs a durable intent that
+        // collects it afterwards (P3). Without one, the recovery path is secured *before*
+        // the Pod changes: a failed save then leaves the Pod exactly as it was, and an
+        // early `FinalizeDelete` is harmless because it is retained while Finalizers remain.
+        let finalize = (pod.meta.deletion_timestamp.is_some() && pod.meta.finalizers.is_empty())
+            .then(|| FacetIntent::FinalizeDelete {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                uid: pod.meta.uid.clone(),
+                target_rv: next_rv,
+            });
+        let covered = finalize.is_some() && self.pod_delete_is_durable(&pod)?;
+        if let (Some(intent), false) = (&finalize, covered) {
+            self.enqueue_intent(intent.clone())?;
+        }
+
         let wrapped = KubeObject::Pod(pod.clone());
         self.write_object(&key, wrapped.clone())?;
         self.watch_bus.publish(WatchEvent {
@@ -703,13 +719,10 @@ where
             prev_object: Some(prev),
         })?;
 
-        if pod.meta.deletion_timestamp.is_some() && pod.meta.finalizers.is_empty() {
-            self.enqueue_intent(FacetIntent::FinalizeDelete {
-                namespace: namespace.to_owned(),
-                name: name.to_owned(),
-                uid: pod.meta.uid.clone(),
-                target_rv: next_rv,
-            })?;
+        if let (Some(intent), true) = (finalize, covered) {
+            // The removal is stored and the queued delete already collects the Pod, so
+            // failing to save this auxiliary intent does not fail the update.
+            let _ = self.enqueue_intent(intent);
         }
 
         Ok(pod)
@@ -1077,7 +1090,7 @@ where
         })?;
 
         if heartbeat_may_mark_ready(caller, node_name) {
-            self.mark_node_ready(node_name)?;
+            self.mark_node_ready_after_heartbeat(node_name);
         }
         Ok(lease)
     }
@@ -1159,9 +1172,19 @@ where
         })?;
         let node_name = lease.meta.name.clone();
         if heartbeat_may_mark_ready(caller, &node_name) {
-            self.mark_node_ready(&node_name)?;
+            self.mark_node_ready_after_heartbeat(&node_name);
         }
         Ok(lease)
+    }
+
+    /// Follow-up of a heartbeat whose Lease is already stored and published.
+    ///
+    /// A failure here is not a failure of the heartbeat: reporting one would make the
+    /// client retry a create that now answers `409 AlreadyExists` (or an update whose
+    /// `resourceVersion` has moved on). The Node simply stays `NotReady`, which is the safe
+    /// side (P4), until the next renewal retries the transition.
+    fn mark_node_ready_after_heartbeat(&mut self, node_name: &str) {
+        let _ = self.mark_node_ready(node_name);
     }
 
     /// Marks a registered Node `Ready` after a successful Lease heartbeat.
@@ -1257,6 +1280,10 @@ where
     }
 
     /// Minimal Scheduler enforcing single-bind onto Ready, lease-valid Nodes (Invariant P4).
+    ///
+    /// Returns the placements that hold when the pass ends: bound, or still reserved with
+    /// a durable `BindPod` waiting for its Child Facet. A placement discarded while it was
+    /// applied (e.g. the Node's Lease expired in between) is not reported.
     pub fn schedule_pending_pods(&mut self) -> Result<Vec<(String, String, String)>, ApiError> {
         let mut eligible_nodes: Vec<String> = Vec::new();
         for obj in self.store.list(ResourceKind::Node, None)? {
@@ -1349,7 +1376,27 @@ where
         }
 
         let _ = self.reconcile_facets();
+        scheduled.retain(|(ns, name, node)| self.placement_holds(ns, name, node));
         Ok(scheduled)
+    }
+
+    /// Whether the Pod is bound to `node`, or its durable `BindPod` is still queued.
+    fn placement_holds(&self, namespace: &str, name: &str, node: &str) -> bool {
+        let queued = self.intent_queue.iter().any(|intent| {
+            matches!(intent, FacetIntent::BindPod { namespace: ns, name: n, node_name, .. }
+                if ns == namespace && n == name && node_name == node)
+        });
+        if queued {
+            return true;
+        }
+        let facet = FacetId::Namespace(namespace.to_owned());
+        let key = ResourceKey::namespaced(ResourceKind::Pod, namespace, name);
+        match self.facets.facet_get(&facet, &key) {
+            Ok(Some(KubeObject::Pod(pod))) => pod.spec.node_name.as_deref() == Some(node),
+            Ok(_) => false,
+            // Applied, but the facet stopped answering since: the single-bind table knows.
+            Err(_) => self.authoritative_binding(namespace, name) == Some(node),
+        }
     }
 
     /// Idempotently reconciles queued Parent Supervisor -> Child Facet intents (Invariant P3).
@@ -2003,6 +2050,40 @@ where
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Whether a queued (hence durable, see [`Self::enqueue_intent`]) intent already
+    /// deletes this incarnation of `pod` once its Finalizers are released.
+    fn pod_delete_is_durable(&self, pod: &Pod) -> Result<bool, ApiError> {
+        let namespace = pod.meta.namespace.as_deref().unwrap_or_default();
+        let queued = self.intent_queue.iter().any(|intent| match intent {
+            FacetIntent::MarkDeleting {
+                namespace: ns,
+                name,
+                uid,
+                target_rv,
+                ..
+            }
+            | FacetIntent::FinalizeDelete {
+                namespace: ns,
+                name,
+                uid,
+                target_rv,
+            } => {
+                ns == namespace
+                    && *name == pod.meta.name
+                    && intent_targets(uid, *target_rv, &pod.meta.uid)
+            }
+            FacetIntent::BindPod { .. } | FacetIntent::DeleteNamespace { .. } => false,
+        });
+        if queued {
+            return Ok(true);
+        }
+        let ns_key = ResourceKey::cluster(ResourceKind::Namespace, namespace);
+        Ok(self
+            .store
+            .get(&ns_key)?
+            .is_some_and(|ns| self.has_namespace_delete_intent(namespace, &ns.meta().uid)))
     }
 
     fn has_delete_intent(&self, namespace: &str, name: &str) -> bool {

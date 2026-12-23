@@ -3,6 +3,7 @@
 
 pub mod authz;
 pub mod control_plane;
+pub mod defaults;
 pub mod lease;
 pub mod memory;
 pub mod meta;
@@ -14,6 +15,9 @@ mod kani_proofs;
 
 pub use authz::Authorizer;
 pub use control_plane::{ControlPlane, DeleteOutcome, DeletePreconditions};
+pub use defaults::{
+    default_pod_spec, default_volume, DEFAULT_TOKEN_EXPIRATION_SECONDS, DEFAULT_VOLUME_MODE,
+};
 pub use lease::{compute_lease_expiry, is_lease_valid};
 pub use memory::{
     AdapterProfile, InMemoryStateStore, InMemoryWatchBus, ManualClock, SimulatedFacetSupervisor,
@@ -154,5 +158,26 @@ mod tests {
         assert!(FieldSelector::parse("=bad").is_err());
         assert!(FieldSelector::parse("no_operator").is_err());
         assert!(LabelSelector::parse("a=b,c!=d").is_ok());
+    }
+
+    /// The whole visitor on every ASCII separator (Kani proves the split itself, on bytes).
+    #[test]
+    fn unit_p6_only_a_comma_splits_selector_clauses() {
+        for sep in 0u8..128 {
+            let input = format!("a={}b=", char::from(sep));
+            let mut keys = Vec::new();
+            let result = selector::visit_selector_clauses(&input, |k, _, negated| {
+                keys.push((k.to_owned(), negated));
+            });
+            assert!(result.is_ok(), "{input:?}");
+            let want: &[&str] = if sep == b',' { &["a", "b"] } else { &["a"] };
+            assert_eq!(
+                keys,
+                want.iter()
+                    .map(|k| ((*k).to_owned(), false))
+                    .collect::<Vec<_>>(),
+                "{input:?}"
+            );
+        }
     }
 }

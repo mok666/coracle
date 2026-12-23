@@ -491,13 +491,22 @@ impl WatchPump {
     /// The stream's absolute `timeoutSeconds` deadline also bounds a pending send, so a
     /// client that stops reading can never keep the stream (and its subscription) alive
     /// past its deadline — during the initial snapshot, lag replay, live delivery or
-    /// bookmarks alike.
+    /// bookmarks alike. The deadline wins over a free buffer slot: once it has passed,
+    /// nothing more is queued.
     async fn send(&self, v: &Value) -> bool {
+        // The timer below may lag the clock by up to its resolution, so look at it first.
+        if self
+            .deadline
+            .is_some_and(|d| d <= tokio::time::Instant::now())
+        {
+            return false;
+        }
         let mut shutdown = self.rt.shutdown.clone();
         tokio::select! {
-            r = self.tx.send(Ok(frame(v))) => r.is_ok(),
+            biased;
             () = wait_shutdown(&mut shutdown) => false,
             () = sleep_until_opt(self.deadline) => false,
+            r = self.tx.send(Ok(frame(v))) => r.is_ok(),
         }
     }
 
@@ -544,6 +553,8 @@ impl WatchPump {
         bookmarks.tick().await;
         loop {
             let recv = tokio::select! {
+                // In order: a stream that has ended is never kept busy by newer events.
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 // The HTTP body receiver was dropped (client disconnected): release the
                 // task, its broadcast subscription and the runtime handle immediately,

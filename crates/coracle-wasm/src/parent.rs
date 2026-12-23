@@ -182,6 +182,10 @@ pub struct StreamFrames {
     pub close: bool,
     /// The stream's state after these frames (for hibernated WebSocket attachments).
     pub cursor: u64,
+    /// Whether any of the processed events is of the kind and namespace the stream
+    /// watches, even if a selector left it out of `frames`. A shell may only answer such
+    /// an event with a `BOOKMARK`: writes elsewhere must not be signalled.
+    pub in_scope: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -789,6 +793,9 @@ impl ParentRuntime {
         if !fresh.is_empty() {
             for (id, stream) in &mut self.streams {
                 let before = stream.cursor().value();
+                let in_scope = fresh
+                    .iter()
+                    .any(|ev| ev.resource_version.value() > before && stream.covers(ev));
                 let frames: Vec<Value> = fresh.iter().filter_map(|ev| stream.forward(ev)).collect();
                 // Events a selector filters out still advance the cursor: report it, so a
                 // hibernated WebSocket Watch resumes from where it really is.
@@ -798,6 +805,7 @@ impl ParentRuntime {
                         frames,
                         close: false,
                         cursor: stream.cursor().value(),
+                        in_scope,
                     });
                 }
             }
@@ -1128,7 +1136,7 @@ mod tests {
         );
         let rv = fx.rv.unwrap();
         assert!(
-            matches!(&fx.frames[..], [StreamFrames { stream: 3, frames, cursor, close: false }]
+            matches!(&fx.frames[..], [StreamFrames { stream: 3, frames, cursor, close: false, in_scope: false }]
                 if frames.is_empty() && *cursor == rv),
             "{:?}",
             fx.frames

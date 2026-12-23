@@ -1106,6 +1106,89 @@ async fn run_script(t: &mut Target) -> (Vec<Step>, Vec<u64>) {
         415,
     )
     .await;
+    // ---- Shared rules added in Phase 2a -----------------------------------------------
+    s.get(
+        "unauthorized list with a future RV -> 403, not a 504 naming the current RV",
+        "/api/v1/namespaces/default/secrets?resourceVersion=999999",
+        ALICE,
+        403,
+    )
+    .await;
+    let ended = s
+        .get(
+            "watch already past timeoutSeconds=0 sends nothing",
+            "/api/v1/namespaces/default/configmaps?watch=true&timeoutSeconds=0",
+            ADMIN,
+            200,
+        )
+        .await;
+    assert_eq!(ended, "");
+    let csi = s
+        .post(
+            "CSINode annotations are stored",
+            "/apis/storage.k8s.io/v1/csinodes",
+            NODE1,
+            &json!({
+                "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
+                "metadata": {"name": "node-1", "annotations": {
+                    "storage.alpha.kubernetes.io/migrated-plugins": "kubernetes.io/x"}},
+                "spec": {"drivers": []},
+            }),
+            201,
+        )
+        .await;
+    assert!(csi["metadata"]["annotations"].is_object(), "{csi}");
+    let csi_patch = json!({"metadata": {
+        "resourceVersion": csi["metadata"]["resourceVersion"],
+        "annotations": {"example.com/k": "v"}}});
+    for (what, want) in [
+        (
+            "CSINode annotations patched at the resourceVersion read",
+            200,
+        ),
+        (
+            "CSINode annotations patched at a stale resourceVersion",
+            409,
+        ),
+    ] {
+        s.patch(
+            what,
+            "/apis/storage.k8s.io/v1/csinodes/node-1",
+            ADMIN,
+            MERGE,
+            &csi_patch,
+            want,
+        )
+        .await;
+    }
+    let mut vol = pod_obj("default", "volumes", &[], &["s1"]);
+    vol["spec"]["volumes"].as_array_mut().unwrap().push(
+        json!({"name": "tok", "projected": {"sources": [
+            {"serviceAccountToken": {"path": "token"}}
+        ]}}),
+    );
+    let vol = s
+        .post(
+            "volume defaults",
+            "/api/v1/namespaces/default/pods",
+            ADMIN,
+            &vol,
+            201,
+        )
+        .await;
+    let volumes = vol["spec"]["volumes"].as_array().unwrap();
+    assert_eq!(volumes[0]["secret"]["defaultMode"], 420, "{vol}");
+    let token = &volumes[1]["projected"]["sources"][0]["serviceAccountToken"];
+    assert_eq!(token["expirationSeconds"], 3600, "{vol}");
+    s.patch(
+        "json patch: add at the root replaces the document",
+        "/api/v1/namespaces/default/configmaps/c1",
+        ADMIN,
+        JSONPATCH,
+        &json!([{"op": "add", "path": "", "value": cm_obj("default", "c1", "root")}]),
+        200,
+    )
+    .await;
     s.delete(
         "delete c1",
         "/api/v1/namespaces/default/configmaps/c1",

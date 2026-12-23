@@ -459,7 +459,21 @@ async fn redteam_node_informer_sees_only_its_own_node() {
     .await;
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("\"node-a\""), "{body}");
+    let frames: Vec<Value> = body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let seen: Vec<(&str, &str, &str)> = frames
+        .iter()
+        .map(|f| {
+            (
+                f["type"].as_str().unwrap(),
+                f["object"]["kind"].as_str().unwrap(),
+                f["object"]["metadata"]["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(seen, [("ADDED", "Node", "node-a")], "{body}");
     assert!(!body.contains("\"node-b\""), "{body}");
     srv.shutdown().await;
 }
@@ -1498,9 +1512,43 @@ async fn redteam_namespace_cascade_cannot_bypass_finalizer_holds() {
         .await
         .unwrap();
     assert!(held["metadata"]["deletionTimestamp"].is_string());
-    assert!(held["data"]["k"].is_string(), "held data is intact");
+    assert_eq!(held["data"], sec["data"], "held data is intact");
     assert!(dir.path().join("facets").join("ns-vault.sqlite").exists());
     healthy(&http, &base).await;
+    srv.shutdown().await;
+}
+
+/// CWE-200: a LIST asking for a future RV is authorized before it is compared, so a caller
+/// without `list` learns nothing about the cluster's current RV from the `504`.
+#[tokio::test]
+async fn redteam_future_rv_list_never_discloses_the_current_rv() {
+    let dir = TempDir::new().unwrap();
+    let srv = start_server(test_config(dir.path())).await.unwrap();
+    let base = srv.base_url();
+    let http = Client::new();
+    bootstrap(&http, &base).await;
+    let secrets = format!("{base}/api/v1/namespaces/default/secrets");
+    for query in [
+        "resourceVersion=999999",
+        "resourceVersion=999999&resourceVersionMatch=NotOlderThan",
+        "resourceVersion=999999&resourceVersionMatch=Exact",
+        "resourceVersion=1&resourceVersionMatch=Exact",
+        "watch=true&resourceVersion=999999",
+    ] {
+        let url = format!("{secrets}?{query}");
+        for resp in [
+            http.get(&url).send().await.unwrap(),
+            get(&http, &url, NODE_A).await,
+        ] {
+            assert_eq!(resp.status(), 403, "{query}");
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains("999999"), "{query}: {body}");
+            assert!(!body.contains("resource version"), "{query}: {body}");
+        }
+    }
+    // An authorized caller still gets the retryable answer.
+    let url = format!("{secrets}?resourceVersion=999999");
+    assert_eq!(get(&http, &url, ADMIN).await.status(), 504);
     srv.shutdown().await;
 }
 

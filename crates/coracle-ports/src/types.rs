@@ -300,6 +300,10 @@ pub struct CsiNode {
     pub meta: ObjectMeta,
     #[serde(default)]
     pub spec_json: String,
+    /// `metadata.annotations`: the kubelet records its CSI migration state there
+    /// (`storage.alpha.kubernetes.io/migrated-plugins`) and compares it on every start.
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
 }
 
 /// Unified typed envelope for Kubernetes MVP objects stored across Parent Supervisor & Child Facets.

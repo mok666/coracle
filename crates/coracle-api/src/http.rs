@@ -1161,15 +1161,21 @@ impl WatchStream {
             && self.label_sel.as_ref().is_none_or(|ls| ls.matches(obj))
     }
 
+    /// Whether the event belongs to the kind and namespace this stream watches, i.e. to
+    /// what its caller was authorized to watch, before any selector.
+    #[must_use]
+    pub fn covers(&self, ev: &WatchEvent) -> bool {
+        ev.resource_kind == self.def.kind
+            && (self.namespace.is_none() || ev.namespace == self.namespace)
+    }
+
     /// Projects one raw bus event into the frame this stream must send, if any.
     pub fn forward(&mut self, ev: &WatchEvent) -> Option<Value> {
         if ev.resource_version <= self.cursor {
             return None;
         }
         self.cursor = ev.resource_version;
-        if ev.resource_kind != self.def.kind
-            || (self.namespace.is_some() && ev.namespace != self.namespace)
-        {
+        if !self.covers(ev) {
             return None;
         }
         project_watch_event(ev, |o| self.matches(o)).map(|out| encode_watch_event(&out))
