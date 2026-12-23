@@ -2,7 +2,8 @@
 # 実 kubelet を coracle-local(Standalone 隔離ランタイム、自己署名 TLS)へつなぎ、
 # Plan 0001 の Scenario 1〜5 を実 kubelet 1 台で確かめる(Phase 1b の完了条件)。
 #   S1: Node 登録・Ready・heartbeat Lease の更新、kubelet 停止後の NotReady への収束
-#   S2: Pod 作成 → Scheduler の割り当て → kubelet が Watch で受けてコンテナを実際に起動し Running
+#   S2: Pod 作成 → Scheduler の割り当て → kubelet が Watch で受けてコンテナを実際に起動し Running。
+#       coracle-local の再起動後に作った Pod も同じ kubelet が起動する
 #   S3: Finalizer 付き Pod の削除と、coracle-local の再起動をはさんだ GC の収束
 #   S4: ノードのトークンで他 Node・参照されていない Secret が 403(fail-closed)
 #   S5: 古い resourceVersion の更新が 409、Watch の欠落なき再開、再起動前の RV からの Watch が 410
@@ -51,16 +52,42 @@ wait_healthy() {
 start_coracle
 KUBELET_PID=""
 WATCH_PID=""
+# kubelet を止め、終わるまで最長 30 秒待つ。
+stop_kubelet() {
+  local pid=$KUBELET_PID
+  KUBELET_PID=""
+  sudo kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 30); do sudo kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+  echo "WARNING: kubelet (pid ${pid}) did not exit within 30s"
+}
+# 途中で失敗したときに残る、この試験の Namespace(e2e)のコンテナだけを消す。
+# 成功したときは kubelet が Pod の削除で片付け終えているので、消す物は無い。
+remove_leftover_containers() {
+  local id
+  for id in $(sudo ctr -n k8s.io containers ls -q 2>/dev/null); do
+    if [ "$(sudo ctr -n k8s.io containers info "$id" 2>/dev/null \
+      | jq -r '.Labels["io.kubernetes.pod.namespace"] // empty')" = "e2e" ]; then
+      echo "removing leftover container ${id}"
+      sudo ctr -n k8s.io tasks rm -f "$id" >/dev/null 2>&1 || true
+      sudo ctr -n k8s.io containers rm "$id" >/dev/null 2>&1 || true
+    fi
+  done
+}
 cleanup() {
   status=$?
+  trap - ERR
+  set +e
   if [ -n "$WATCH_PID" ]; then kill "$WATCH_PID" 2>/dev/null || true; fi
-  if [ -n "$KUBELET_PID" ]; then sudo kill "$KUBELET_PID" 2>/dev/null || true; fi
-  if [ -n "$CORACLE_PID" ]; then kill "$CORACLE_PID" 2>/dev/null || true; fi
   if [ "$status" -ne 0 ]; then
     echo "----- coracle-local log -----"; tail -n 200 "$WORK/coracle.log" || true
     echo "----- kubelet log -----"; sudo tail -n 300 "$WORK/kubelet.log" || true
     echo "----- pods -----"; api "https://${ADDR}/api/v1/namespaces/e2e/pods" 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, node: .spec.nodeName, phase: .status.phase, del: .metadata.deletionTimestamp}' || true
   fi
+  # コンテナを消した後に作り直されないよう、kubelet を先に止める。
+  if [ -n "$KUBELET_PID" ]; then stop_kubelet; fi
+  if [ -n "$CORACLE_PID" ]; then kill "$CORACLE_PID" 2>/dev/null || true; fi
+  remove_leftover_containers
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -189,8 +216,16 @@ json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" \
 wait_pod_running web
 [ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: no containerd container for Pod web"; sudo ctr -n k8s.io containers ls || true; exit 1; }
 echo "containerd runs Pod web's container"
-grep -q '"type":"ADDED"' "$WORK/pod-watch.log" && grep -q '"phase":"Running"' "$WORK/pod-watch.log" \
-  || { echo "ERROR: the spec.nodeName Watch did not deliver the Running Pod"; cat "$WORK/pod-watch.log"; exit 1; }
+# GET で Running が見えた時点では、Watch のフレームはまだ curl がファイルへ書く途中のことがある。
+seen=""
+for _ in $(seq 1 30); do
+  if grep -q '"type":"ADDED"' "$WORK/pod-watch.log" && grep -q '"phase":"Running"' "$WORK/pod-watch.log"; then
+    seen=1; break
+  fi
+  sleep 1
+done
+[ -n "$seen" ] \
+  || { echo "ERROR: the spec.nodeName Watch did not deliver the Running Pod within 30s"; cat "$WORK/pod-watch.log"; exit 1; }
 kill "$WATCH_PID" 2>/dev/null || true; WATCH_PID=""
 
 echo "=== Scenario 4: NodeRestriction is fail-closed for the kubelet's token ==="
@@ -266,6 +301,12 @@ echo "pre-restart Watch cursor -> 410 Gone"
 echo "=== Scenario 2 (cont.): the kubelet reconnected and keeps Pod web Running ==="
 wait_pod_running web
 [ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: Pod web's container is gone after the restart"; exit 1; }
+# web の Running は再起動前に保存された値なので、つなぎ直した証拠にならない。再起動後に作った
+# Pod を kubelet が新しく起動して報告することで確かめる。
+json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" "$(pod_json after '[]' '[]')" >/dev/null
+wait_pod_running after
+[ "$(pod_containers after)" -ge 1 ] || { echo "ERROR: no containerd container for Pod after"; exit 1; }
+echo "the kubelet started a Pod created after the restart"
 
 # kubelet は CSINode を初期化できないと約 16 秒で終了する。起動から十分たった今も動いていて、
 # 自分の CSINode を作れていること。
@@ -276,8 +317,22 @@ if sudo grep -q 'Failed to initialize CSINode' "$WORK/kubelet.log"; then
   echo "ERROR: kubelet could not initialize its CSINode"; exit 1
 fi
 
+echo "=== Scenario 3 (cont.): the kubelet cleans up deleted Pods ==="
+# kubelet を止める前に Pod を消し、コンテナを kubelet 自身に片付けさせる。
+for name in web after; do api -X DELETE "$(pod_url "$name")" >/dev/null; done
+for name in web after; do
+  left=""
+  for _ in $(seq 1 90); do
+    left=$(pod_containers "$name")
+    if [ "$left" = "0" ] && [ "$(code_of "$ADMIN_TOKEN" "$(pod_url "$name")")" = "404" ]; then left=done; break; fi
+    sleep 1
+  done
+  [ "$left" = "done" ] || { echo "ERROR: Pod ${name} was not cleaned up (containers left: ${left})"; exit 1; }
+done
+echo "Pods web and after are gone, and so are their containers"
+
 echo "=== Scenario 1 (cont.): a silent kubelet converges to NotReady ==="
-sudo kill "$KUBELET_PID"; KUBELET_PID=""
+stop_kubelet
 not_ready=""
 for _ in $(seq 1 120); do
   ready=$(api "https://${ADDR}/api/v1/nodes/${NODE}" | jq -r '.status.conditions[]? | select(.type=="Ready") | .status')

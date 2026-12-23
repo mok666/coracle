@@ -1,7 +1,7 @@
 ---
 title: Standalone隔離ランタイム 実kubelet接続 手順書
 status: current
-updated: 2026-12-14
+updated: 2026-12-23
 sources:
   - docs/plans/0001-coracle-mvp-control-plane.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
@@ -17,14 +17,15 @@ Adapter 2(`coracle-local`)をLinuxまたはWSL2上で起動し、`coracle_wasm.w
 
 ## 結論(実行の全体像)
 
-`coracle-local`は、親Supervisor(`cluster.sqlite`)とNamespace別`wasmtime`隔離子Facet(`facets/ns-<name>.sqlite`)を単一コマンドで起動します。本手順書ではビルド、トークンファイルの作成、TLSでの起動、`kubeconfig`の生成、実kubelet接続を順に示します。組み込みの固定資格(`admin`、`node:<任意名>`)はありません。トークンファイルに登録したBearerトークンだけが認証を通り、未登録・空・改ざんされたトークンは`401`で拒否されます。
+`coracle-local`は、親Supervisor(`cluster.sqlite`)とNamespace別`wasmtime`隔離子Facet(`facets/ns-<name>.sqlite`)を単一コマンドで起動します。本手順書ではビルド、トークンファイルの作成、TLSでの起動と起動完了の確認、`kubeconfig`の生成、実kubelet接続を順に示します。組み込みの固定資格(`admin`、`node:<任意名>`)はありません。トークンファイルに登録したBearerトークンだけが認証を通り、未登録・空・改ざんされたトークンは`401`で拒否されます。
 
 ```mermaid
 flowchart LR
     B["1. coracle_wasm.wasm をビルド"] --> T["2. トークンファイルを作る"]
     T --> S["3. coracle-local を起動(自己署名 TLS)"]
-    S --> K["4. kubeconfig を生成(CA 埋め込み、トークンは標準入力)"]
-    K --> L["5. 実 kubelet / kubectl を接続"]
+    S --> H["4. /healthz が ok を返すまで待つ"]
+    H --> K["5. kubeconfig を生成(CA 埋め込み、トークンは標準入力)"]
+    K --> L["6. 実 kubelet / kubectl を接続"]
 ```
 
 ## 前提条件とデータ配置
@@ -74,7 +75,15 @@ CSV
 # 3. Standalone 隔離ランタイムを起動する(自己署名 TLS、実時間の時計と定期コントローラ付き)
 "$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data --token-auth-file ./tokens.csv &
 
-# 4. kubeconfig を生成する。トークンはコマンドの引数に出さず、標準入力(-)か 0600 のファイルで渡す。
+# 4. CA 証明書ができ、/healthz が ok を返すまで待つ(最長 60 秒)。待たずに次へ進むと、
+#    ca.crt がまだ無く kubeconfig の生成に失敗する。
+for _ in $(seq 1 60); do
+  [ -s coracle-data/tls/ca.crt ] \
+    && curl -fs --cacert coracle-data/tls/ca.crt https://127.0.0.1:6443/healthz && break
+  sleep 1
+done
+
+# 5. kubeconfig を生成する。トークンはコマンドの引数に出さず、標準入力(-)か 0600 のファイルで渡す。
 printf '%s\n' "$NODE_TOKEN"  | "$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data \
   --print-kubeconfig --token-file - > kubelet.kubeconfig
 printf '%s\n' "$ADMIN_TOKEN" | "$BIN" --bind 127.0.0.1:6443 --data-dir ./coracle-data \
@@ -142,6 +151,8 @@ CIの`hack/e2e/kubelet-e2e.sh`は、上の確認に続けてPlan 0001のScenario
 | Scenario 5 | ConfigMapを古い`resourceVersion`でPUTし、作成時のRVからWatchを再開する | `409`で更新されない。Watchは`MODIFIED`→`ADDED`×3をRV順に欠落なく届ける |
 | Scenario 3 | Finalizer付きPod `gc`を削除し、kubeletがコンテナを止めた後に`coracle-local`を再起動してからFinalizerを外す | 再起動後も削除中のまま残り、Finalizerを外すとGCで`404`になる |
 | Scenario 5(続き) | 再起動前のRVからWatchする | `410 Gone` |
+| Scenario 2(続き) | 再起動した`coracle-local`へ新しいPod `after`を作る | つなぎ直したkubeletがコンテナを起動し、`Running`になる |
+| Scenario 3(続き) | Pod `web`と`after`を削除する | どちらも`404`になり、containerdのコンテナも残らない |
 | Scenario 1(続き) | kubeletを止める | Leaseが切れてNodeが`Ready=True`でなくなる |
 
 Node登録とLease更新は親ストアの操作なので、それだけでは子Facetは作られません。空の`coracle-data`から始めたときは、先にNamespaceを作ってからSQLiteファイルを確かめます。
