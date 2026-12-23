@@ -1,0 +1,197 @@
+# coracle-local に対して実行する Conformance テストの一覧(Kubernetes v1.34.0)。
+#
+# 選ぶ規則: 合否が API サーバーと制御面のコントローラの動きだけで決まり、コンテナの起動を
+# 待たず、Node も要らないもの。coracle が未対応の API のテストも、この規則に合えば外さずに載せる。
+# 規則に合わないものと、kubectl が要るもの(CustomResourcePublishOpenAPI)は
+# docs/plans/0002-kubernetes-conformance.md に件数と理由を書く。
+
+# test/e2e/apimachinery/aggregated_discovery.go
+[sig-api-machinery] AggregatedDiscovery should support raw aggregated discovery endpoint Accept headers [Conformance]
+[sig-api-machinery] AggregatedDiscovery should support raw aggregated discovery request for CRDs [Conformance]
+[sig-api-machinery] AggregatedDiscovery should support aggregated discovery interface [Conformance]
+[sig-api-machinery] AggregatedDiscovery should support aggregated discovery interface for CRDs [Conformance]
+
+# test/e2e/apimachinery/chunking.go
+[sig-api-machinery] Servers with support for API chunking should return chunks of results for list calls [Conformance]
+[sig-api-machinery] Servers with support for API chunking should support continue listing from the last key if the original version has been compacted away, though the list is inconsistent [Slow] [Conformance]
+
+# test/e2e/apimachinery/crd_selectable_fields.go
+[sig-api-machinery] CustomResourceFieldSelectors [Privileged:ClusterAdmin] CustomResourceFieldSelectors MUST list and watch custom resources matching the field selector [Conformance]
+
+# test/e2e/apimachinery/crd_watch.go
+[sig-api-machinery] CustomResourceDefinition Watch [Privileged:ClusterAdmin] CustomResourceDefinition Watch watch on custom resource definition objects [Conformance]
+
+# test/e2e/apimachinery/custom_resource_definition.go
+[sig-api-machinery] CustomResourceDefinition resources [Privileged:ClusterAdmin] Simple CustomResourceDefinition creating/deleting custom resource definition objects works [Conformance]
+[sig-api-machinery] CustomResourceDefinition resources [Privileged:ClusterAdmin] Simple CustomResourceDefinition listing custom resource definition objects works [Conformance]
+[sig-api-machinery] CustomResourceDefinition resources [Privileged:ClusterAdmin] Simple CustomResourceDefinition getting/updating/patching custom resource definition status sub-resource works [Conformance]
+[sig-api-machinery] CustomResourceDefinition resources [Privileged:ClusterAdmin] should include custom resource definition resources in discovery documents [Conformance]
+[sig-api-machinery] CustomResourceDefinition resources [Privileged:ClusterAdmin] custom resource defaulting for requests and from storage works [Conformance]
+
+# test/e2e/apimachinery/discovery.go
+[sig-api-machinery] Discovery should validate PreferredVersion for each APIGroup [Conformance]
+[sig-api-machinery] Discovery should locate the groupVersion and a resource within each APIGroup [Conformance]
+
+# test/e2e/apimachinery/field_validation.go
+[sig-api-machinery] FieldValidation should detect unknown and duplicate fields of a typed object [Conformance]
+[sig-api-machinery] FieldValidation should detect unknown metadata fields of a typed object [Conformance]
+[sig-api-machinery] FieldValidation should create/apply a valid CR for CRD with validation schema [Conformance]
+[sig-api-machinery] FieldValidation should create/apply a CR with unknown fields for CRD with no validation schema [Conformance]
+[sig-api-machinery] FieldValidation should create/apply an invalid CR with extra properties for CRD with validation schema [Conformance]
+[sig-api-machinery] FieldValidation should detect unknown metadata fields in both the root and embedded object of a CR [Conformance]
+[sig-api-machinery] FieldValidation should detect duplicates in a CR when preserving unknown fields [Conformance]
+
+# test/e2e/apimachinery/flowcontrol.go
+[sig-api-machinery] API priority and fairness should support FlowSchema API operations [Conformance]
+[sig-api-machinery] API priority and fairness should support PriorityLevelConfiguration API operations [Conformance]
+
+# test/e2e/apimachinery/garbage_collector.go
+[sig-api-machinery] Garbage collector should delete pods created by rc when not orphaning [Conformance]
+[sig-api-machinery] Garbage collector should delete RS created by deployment when not orphaning [Conformance]
+[sig-api-machinery] Garbage collector should orphan RS created by deployment when deleteOptions.PropagationPolicy is Orphan [Conformance]
+[sig-api-machinery] Garbage collector should not be blocked by dependency circle [Conformance]
+
+# test/e2e/apimachinery/namespace.go
+[sig-api-machinery] Namespaces [Serial] should ensure that all services are removed when a namespace is deleted [Conformance]
+[sig-api-machinery] Namespaces [Serial] should patch a Namespace [Conformance]
+[sig-api-machinery] Namespaces [Serial] should apply changes to a namespace status [Conformance]
+[sig-api-machinery] Namespaces [Serial] should apply an update to a Namespace [Conformance]
+[sig-api-machinery] Namespaces [Serial] should apply a finalizer to a Namespace [Conformance]
+
+# test/e2e/apimachinery/resource_quota.go
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and ensure its status is promptly calculated. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a service. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a secret. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a pod. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a configMap. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a replication controller. [Conformance]
+[sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a replica set. [Conformance]
+[sig-api-machinery] ResourceQuota should verify ResourceQuota with terminating scopes. [Conformance]
+[sig-api-machinery] ResourceQuota should verify ResourceQuota with best effort scope. [Conformance]
+[sig-api-machinery] ResourceQuota should be able to update and delete ResourceQuota. [Conformance]
+[sig-api-machinery] ResourceQuota should manage the lifecycle of a ResourceQuota [Conformance]
+[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]
+
+# test/e2e/apimachinery/server_version.go
+[sig-api-machinery] server version should find the server version [Conformance]
+
+# test/e2e/apimachinery/table_conversion.go
+[sig-api-machinery] Servers with support for Table transformation should return a 406 for a backend which does not implement metadata [Conformance]
+
+# test/e2e/apimachinery/validatingadmissionpolicy.go
+[sig-api-machinery] ValidatingAdmissionPolicy [Privileged:ClusterAdmin] should validate against a Deployment [Conformance]
+[sig-api-machinery] ValidatingAdmissionPolicy [Privileged:ClusterAdmin] should allow expressions to refer variables. [Conformance]
+[sig-api-machinery] ValidatingAdmissionPolicy [Privileged:ClusterAdmin] should support ValidatingAdmissionPolicy API operations [Conformance]
+[sig-api-machinery] ValidatingAdmissionPolicy [Privileged:ClusterAdmin] should support ValidatingAdmissionPolicyBinding API operations [Conformance]
+
+# test/e2e/apimachinery/watch.go
+[sig-api-machinery] Watchers should observe add, update, and delete watch notifications on configmaps [Conformance]
+[sig-api-machinery] Watchers should be able to start watching from a specific resource version [Conformance]
+[sig-api-machinery] Watchers should be able to restart watching from the last resource version observed by the previous watch [Conformance]
+[sig-api-machinery] Watchers should observe an object deletion if it stops meeting the requirements of the selector [Conformance]
+[sig-api-machinery] Watchers should receive events on concurrent watches in same order [Conformance]
+
+# test/e2e/apps/cronjob.go
+[sig-apps] CronJob should support CronJob API operations [Conformance]
+
+# test/e2e/apps/disruption.go
+[sig-apps] DisruptionController Listing PodDisruptionBudgets for all namespaces should list and delete a collection of PodDisruptionBudgets [Conformance]
+[sig-apps] DisruptionController should create a PodDisruptionBudget [Conformance]
+
+# test/e2e/auth/certificates.go
+[sig-auth] Certificates API [Privileged:ClusterAdmin] should support CSR API operations [Conformance]
+
+# test/e2e/auth/service_accounts.go
+[sig-auth] ServiceAccounts should run through the lifecycle of a ServiceAccount [Conformance]
+[sig-auth] ServiceAccounts should guarantee kube-root-ca.crt exist in any namespace [Conformance]
+[sig-auth] ServiceAccounts should update a ServiceAccount [Conformance]
+[sig-auth] ServiceAccounts should create a serviceAccountToken and ensure a successful TokenReview [Conformance]
+
+# test/e2e/auth/subjectreviews.go
+[sig-auth] SubjectReview should support SubjectReview API operations [Conformance]
+
+# test/e2e/common/node/configmap.go
+[sig-node] ConfigMap should fail to create ConfigMap with empty key [Conformance]
+[sig-node] ConfigMap should run through a ConfigMap lifecycle [Conformance]
+
+# test/e2e/common/node/lease.go
+[sig-node] Lease lease API should be available [Conformance]
+
+# test/e2e/common/node/podtemplates.go
+[sig-node] PodTemplates should run the lifecycle of PodTemplates [Conformance]
+[sig-node] PodTemplates should delete a collection of pod templates [Conformance]
+[sig-node] PodTemplates should replace a pod template [Conformance]
+
+# test/e2e/common/node/runtimeclass.go
+[sig-node] RuntimeClass should support RuntimeClasses API operations [Conformance]
+
+# test/e2e/common/node/secrets.go
+[sig-node] Secrets should fail to create secret due to empty secret key [Conformance]
+[sig-node] Secrets should patch a secret [Conformance]
+
+# test/e2e/common/storage/configmap_volume.go
+[sig-storage] ConfigMap should be immutable if `immutable` field is set [Conformance]
+
+# test/e2e/common/storage/secrets_volume.go
+[sig-storage] Secrets should be immutable if `immutable` field is set [Conformance]
+
+# test/e2e/instrumentation/core_events.go
+[sig-instrumentation] Events should manage the lifecycle of an event [Conformance]
+[sig-instrumentation] Events should delete a collection of events [Conformance]
+
+# test/e2e/instrumentation/events.go
+[sig-instrumentation] Events API should ensure that an event can be fetched, patched, deleted, and listed [Conformance]
+[sig-instrumentation] Events API should delete a collection of events [Conformance]
+
+# test/e2e/network/endpointslice.go
+[sig-network] EndpointSlice should have Endpoints and EndpointSlices pointing to API Server [Conformance]
+[sig-network] EndpointSlice should create and delete Endpoints and EndpointSlices for a Service with a selector specified [Conformance]
+[sig-network] EndpointSlice should support creating EndpointSlice API operations [Conformance]
+
+# test/e2e/network/endpointslicemirroring.go
+[sig-network] EndpointSliceMirroring should mirror a custom Endpoints resource through create update and delete [Conformance]
+
+# test/e2e/network/ingress.go
+[sig-network] Ingress API should support creating Ingress API operations [Conformance]
+
+# test/e2e/network/ingressclass.go
+[sig-network] IngressClass API should support creating IngressClass API operations [Conformance]
+
+# test/e2e/network/service.go
+[sig-network] Services should provide secure master service [Conformance]
+[sig-network] Services should find a service from listing all namespaces [Conformance]
+[sig-network] Services should test the lifecycle of an Endpoint [Conformance]
+[sig-network] Services should complete a service status lifecycle [Conformance]
+[sig-network] Services should delete a collection of services [Conformance]
+
+# test/e2e/network/service_cidrs.go
+[sig-network] ServiceCIDR and IPAddress API should support ServiceCIDR API operations [Conformance]
+[sig-network] ServiceCIDR and IPAddress API should support IPAddress API operations [Conformance]
+
+# test/e2e/node/node_lifecycle.go
+[sig-node] Node Lifecycle should run through the lifecycle of a node [Conformance]
+
+# test/e2e/scheduling/limit_range.go
+[sig-scheduling] LimitRange should create a LimitRange with defaults and ensure pod has those defaults applied. [Conformance]
+[sig-scheduling] LimitRange should list, patch and delete a LimitRange by collection [Conformance]
+
+# test/e2e/storage/csi_inline.go
+[sig-storage] CSIInlineVolumes should support CSIVolumeSource in Pod API [Conformance]
+[sig-storage] CSIInlineVolumes should run through the lifecycle of a CSIDriver [Conformance]
+
+# test/e2e/storage/csi_node.go
+[sig-storage] CSINodes CSI Conformance should run through the lifecycle of a csinode [Conformance]
+
+# test/e2e/storage/csistoragecapacity.go
+[sig-storage] CSIStorageCapacity should support CSIStorageCapacities API operations [Conformance]
+
+# test/e2e/storage/persistent_volumes.go
+[sig-storage] PersistentVolumes CSI Conformance should run through the lifecycle of a PV and a PVC [Conformance]
+[sig-storage] PersistentVolumes CSI Conformance should apply changes to a pv/pvc status [Conformance]
+
+# test/e2e/storage/storageclass.go
+[sig-storage] StorageClasses CSI Conformance should run through the lifecycle of a StorageClass [Conformance]
+
+# test/e2e/storage/volume_attachment.go
+[sig-storage] VolumeAttachment Conformance should run through the lifecycle of a VolumeAttachment [Conformance]
+[sig-storage] VolumeAttachment Conformance should apply changes to a volumeattachment status [Conformance]
