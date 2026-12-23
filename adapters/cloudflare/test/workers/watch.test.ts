@@ -289,6 +289,15 @@ describe("WebSocket Watch bookmarks", () => {
         ws.serializeAttachment(legacy);
       }
     });
+    // A write elsewhere does not start it: "a", 31 s later, would already send one.
+    expect(
+      await post(stub, "/api/v1/namespaces", {
+        apiVersion: "v1",
+        kind: "Namespace",
+        metadata: { name: "other" },
+      }),
+    ).toBe(201);
+    await admin(stub, "clock/advance?ms=31000");
     expect(await post(stub, CM, configMap("a"))).toBe(201);
     await admin(stub, "clock/advance?ms=31000");
     expect(await post(stub, CM, configMap("b"))).toBe(201);

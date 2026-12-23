@@ -651,12 +651,16 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         const att = s.ws.deserializeAttachment() as WsAttachment | null;
         if (att) {
           const now = this.now();
-          let sentAt = att.rv_sent_at ?? now;
+          let sentAt = att.rv_sent_at;
           if (sf.frames.length > 0) {
+            sentAt = now;
+          } else if (sf.in_scope && sentAt === undefined) {
+            // Not on a commit elsewhere: it would decide when the first BOOKMARK is due.
             sentAt = now;
           } else if (
             sf.in_scope &&
             att.spec.allow_bookmarks &&
+            sentAt !== undefined &&
             now - sentAt >= BOOKMARK_INTERVAL_MS
           ) {
             // The resourceVersion only moves on commits, so a periodic BOOKMARK needs no
