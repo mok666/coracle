@@ -121,7 +121,8 @@ expect_code() {
   [ "$got" = "$want" ] || { echo "ERROR: ${what}: want HTTP ${want}, got ${got}"; exit 1; }
   echo "ok: ${what} -> ${got}"
 }
-json_post() { api -X POST -H 'Content-Type: application/json' "$1" -d "$2"; }
+# 引数は URL、本文、続けて curl の追加の引数。
+json_post() { local url=$1 body=$2; shift 2; api -X POST -H 'Content-Type: application/json' "$@" "$url" -d "$body"; }
 # この実行が作った Pod のコンテナの数。containerd に聞けなかったときは何も出さずに失敗し、
 # 0 件とは区別する。
 pod_containers() {
@@ -238,10 +239,26 @@ pod_json() { # name, finalizers(JSON 配列), volumes(JSON 配列)
 JSON
 }
 # Pod を作り、uid を控える。引数は pod_json と同じ。
+# サーバーは応答の前に Pod を保存するので、応答を受け取れなくても kubelet がコンテナを起動しうる。
+# そのときは名前で引き直して uid を控え、後始末の対象に入れてから失敗する。NS はこの実行だけの
+# 名前なので、同じ名前の Pod はこの実行が作った物に限られる。
 create_pod() {
   local uid
-  uid=$(json_post "https://${ADDR}/api/v1/namespaces/${NS}/pods" "$(pod_json "$@")" | jq -er '.metadata.uid')
-  POD_UID[$1]=$uid
+  if uid=$(json_post "https://${ADDR}/api/v1/namespaces/${NS}/pods" "$(pod_json "$@")" --max-time 30 \
+    | jq -er '.metadata.uid'); then
+    POD_UID[$1]=$uid
+    return 0
+  fi
+  echo "ERROR: no usable response to creating Pod $1"
+  for _ in $(seq 1 5); do
+    if uid=$(api --max-time 5 "$(pod_url "$1")" 2>/dev/null | jq -er '.metadata.uid'); then
+      POD_UID[$1]=$uid
+      echo "Pod $1 was created anyway (uid ${uid}); its containers will be cleaned up"
+      break
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 echo "=== Scenario 2: Pod creation converges to Running through the kubelet's Watch ==="
@@ -355,6 +372,18 @@ api "https://${ADDR}/apis/storage.k8s.io/v1/csinodes/${NODE}" >/dev/null \
 if sudo grep -q 'Failed to initialize CSINode' "$WORK/kubelet.log"; then
   echo "ERROR: kubelet could not initialize its CSINode"; exit 1
 fi
+# 旧版へ戻すときの手順(手順書)のスクリプトで、kubelet が作った CSINode の注釈を控えて書き戻す。
+csinode_url="https://${ADDR}/apis/storage.k8s.io/v1/csinodes/${NODE}"
+probe() { api -X PATCH -H 'Content-Type: application/merge-patch+json' "$csinode_url" \
+  -d "{\"metadata\":{\"annotations\":{\"e2e.coracle.dev/probe\":$1}}}" >/dev/null; }
+csinode_tool() { CORACLE_SERVER="https://${ADDR}" CORACLE_CA_FILE="$CA" ADMIN_TOKEN="$ADMIN_TOKEN" \
+  bash hack/csinode-annotations.sh "$1" "$WORK/csinode-annotations.json"; }
+probe '"kept"'
+csinode_tool backup
+probe null
+csinode_tool restore
+[ "$(api "$csinode_url" | jq -r '.metadata.annotations["e2e.coracle.dev/probe"]')" = "kept" ] \
+  || { echo "ERROR: the CSINode annotation was not restored"; exit 1; }
 
 echo "=== Scenario 3 (cont.): the kubelet cleans up deleted Pods ==="
 # kubelet を止める前に Pod を消し、コンテナを kubelet 自身に片付けさせる。
