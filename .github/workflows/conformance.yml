@@ -1,0 +1,81 @@
+# Kubernetes 公式 Conformance の API 適合サブセットを coracle-local に当て、記録済みの
+# ベースラインと比べる(docs/plans/0002-kubernetes-conformance.md の Phase 1)。
+# opt-in: 手動で起動するか、ハーネス自体を変えた PR でだけ走る。必須のゲートではない。
+name: Conformance (API subset)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "hack/conformance/**"
+      - ".github/workflows/conformance.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-subset:
+    name: Kubernetes v1.34.0 API subset against coracle-local
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-conformance-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build coracle-wasm and coracle-local
+        run: |
+          cargo build --target wasm32-unknown-unknown -p coracle-wasm --release
+          cargo build -p coracle-local --bin coracle-local
+
+      - name: Run the API subset and compare it with the baseline
+        env:
+          CONFORMANCE_OUT: ${{ runner.temp }}/conformance
+        run: bash hack/conformance/run.sh
+
+      - name: Summarize the results
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/conformance
+        run: |
+          [ -s "$OUT/results.tsv" ] || exit 0
+          {
+            echo "### Conformance API subset"
+            echo '```'
+            cut -f1 "$OUT/results.tsv" | sort | uniq -c
+            echo
+            grep '^passed' "$OUT/results.tsv" | cut -f2 || true
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: conformance-api-subset
+          path: ${{ runner.temp }}/conformance
+          if-no-files-found: ignore
+          retention-days: 14

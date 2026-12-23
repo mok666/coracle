@@ -1,2 +1,3 @@
 # シェルスクリプトは Windows で checkout しても LF のまま使う。
 *.sh text eol=lf
+hack/conformance/* text eol=lf

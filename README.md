@@ -62,6 +62,7 @@ Coracle enforces seven core invariants (**P1–P7**) across five complementary v
 ## Documentation
 
 - [Plan 0001: Coracle MVP Control Plane (Japanese)](docs/plans/0001-coracle-mvp-control-plane.md)
+- [Plan 0002: Kubernetes Conformance, phased adoption and measured baseline (Japanese)](docs/plans/0002-kubernetes-conformance.md)
 - [ADR 0001: Functional Core and Dual Adapters](docs/adr/0001-functional-core-and-dual-adapters.md)
 - [ADR 0002: Formal Verification Stack](docs/adr/0002-formal-verification-stack.md)
 - [TLA+ Specification: CoracleControlPlane.tla](spec/tla/CoracleControlPlane.tla)
