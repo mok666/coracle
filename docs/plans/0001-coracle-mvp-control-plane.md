@@ -1,12 +1,14 @@
 ---
 title: Coracle MVPコントロールプレーン 計画書
 status: current
-updated: 2026-12-14
+updated: 2026-12-23
 sources:
   - README.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
   - docs/adr/0002-formal-verification-stack.md
   - docs/adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md
+  - docs/adr/0004-node-incarnation-readiness-and-unserved-apis.md
+  - docs/adr/0005-vcluster-and-regional-clusters.md
   - docs/runbooks/standalone-kubelet-e2e.md
   - docs/runbooks/cloudflare-do-facets-e2e.md
   - spec/tla/CoracleControlPlane.tla
@@ -29,7 +31,7 @@ CoracleのPhase 1 MVPでは、VPS上で保守する従来のKubernetesコント�
 | 観点 | Before(VPS上のk8sコントロールプレーン) | After(Coracle Phase 1 MVP) |
 |---|---|---|
 | 保守対象 | VMのOS更新、SSH管理、etcdクォーラム保守が必要 | OSとSSH保守が不要。Cloudflare DO/Facets上で管理不要なSQLite永続化 |
-| ワーカー接続 | ノード側ポート公開や制御面への常時VPN構成になりやすい | 実kubeletからのOutbound HTTPS接続のみで完結(`logs`/`exec`のReverse TunnelはPhase 2) |
+| ワーカー接続 | ノード側ポート公開や制御面への常時VPN構成になりやすい | 実kubeletからのOutbound HTTPS接続のみで完結(`logs`/`exec`のReverse TunnelはPhase 2c) |
 | ベンダー中立性 | マネージドk8sはクラウド固有実装へ依存しやすい | 同一の`wasm32`バイナリと`FacetSupervisorPort`隔離モデルをCloudflare DO/FacetsとStandalone(`wasmtime`+独立SQLite)の両方で同一実行 |
 | 品質保証 | 単体テストと運用ノウハウに依存し、境界条件の不具合が残りやすい | TLA+、`stateright`、Kani、`proptest`、実kubelet BDDの5層で不変条件P1〜P7を連続検証 |
 
@@ -41,8 +43,10 @@ Phase 0の設計と仕様を起点として、段階PRの状態を以下に整�
 |---|---|---|---|
 | Phase 1a | `coracle-core`と形式検証ゲート | 完了(#2) | なし |
 | Phase 1b | Standalone隔離アダプタと実kubelet E2E | 完了(#3) | なし |
-| Phase 1c | Cloudflare DO/Facetsアダプタと等価性検証 | 実装済み・レビュー中(#5) | `workerd`上のScenario 1〜5・Red Team・Scenario 6はCIで通過。実エッジでの実kubelet E2Eが残る |
-| Phase 2 | 運用拡張と`lab v2`ドッグフーディング | 未着手 | Outbound Reverse Tunnel(`logs`/`exec`)、CRD、Deployment/ReplicaSet実装 |
+| Phase 1c | Cloudflare DO/Facetsアダプタと等価性検証 | 完了(#5) | 実エッジでの実kubelet E2EはPhase 2bで行う |
+| Phase 2a | Issue #4の指摘の解消と設計の決定 | レビュー中(#6) | 承認後にmerge |
+| Phase 2b | 障害の隔離、Nodeの世代、vCluster | 未着手 | [Phase 2bの項目](#phase-2bの項目)を小さなPRに分けて進める |
+| Phase 2c | 運用拡張と`lab v2`ドッグフーディング | 未着手 | Outbound Reverse Tunnel(`logs`/`exec`)、CRD、Deployment/ReplicaSet実装 |
 
 ## BDDシナリオ(Scenario 1〜6)
 
@@ -73,7 +77,7 @@ Coracleでは7つの不変条件を定義し、[ADR 0002](../adr/0002-formal-ver
 
 ## 実kubelet 1台稼働に必要な最小k8s API集合
 
-Phase 1で実kubelet 1台を稼働させるため、対象APIを10リソース群とDiscoveryに絞ります。CRDや`logs`/`exec`のStreamingサブプロトコルはPhase 2へ送り、Phase 1の検証面積を最小に保ちます。
+Phase 1で実kubelet 1台を稼働させるため、対象APIを10リソース群とDiscoveryに絞ります。CRDや`logs`/`exec`のStreamingサブプロトコルはPhase 2cへ送り、Phase 1の検証面積を最小に保ちます。
 
 | リソース群 | 主なパス | 必須Verb | 配置先(Cloudflareアダプタ) | 用途 |
 |---|---|---|---|---|
@@ -144,14 +148,16 @@ sequenceDiagram
 
 ## 段階PR計画
 
-機能追加と形式検証を小さな単位で積み上げるため、Phase 1以降を4段階のPR群へ分割します。
+機能追加と形式検証を小さな単位で積み上げるため、Phase 1以降を6段階のPR群へ分割します。
 
 ```mermaid
 flowchart LR
     P0["Phase 0: 設計・OSS基礎・TLA+"] --> P1a["Phase 1a: coracle-core + stateright/Kani/proptest"]
     P1a --> P1b["Phase 1b: Standalone Wasmtime隔離 + 実kubelet E2E"]
     P1b --> P1c["Phase 1c: Cloudflare DO/Facets + 等価性E2E"]
-    P1c --> P2["Phase 2: Reverse Tunnel・CRD・lab v2"]
+    P1c --> P2a["Phase 2a: Issue #4の解消 + 設計の決定"]
+    P2a --> P2b["Phase 2b: 障害の隔離・Nodeの世代・vCluster"]
+    P2b --> P2c["Phase 2c: Reverse Tunnel・CRD・lab v2"]
 ```
 
 各段階で追加する成果物と通過条件を以下に固定します。
@@ -161,11 +167,28 @@ flowchart LR
 | Phase 1a(Rustコアと形式検証基盤) | `coracle-ports`、`coracle-core`、`coracle-verify`、`coracle-wasm`の実装と`wasm32`/ネイティブ両ビルド | `stateright`、Kani、`proptest`でP1〜P7をコア単体検証 |
 | Phase 1b(Standalone隔離アダプタと実kubelet E2E) | `coracle-local`(親Supervisor + `wasmtime`子Facet + `facets/<name>.sqlite` + 決定論的`abort()`障害注入)実装 | 実kubelet 1台でScenario 1〜5通過(任意タイミング障害注入でのP3収束含む) |
 | Phase 1c(Cloudflare DO/Facetsと等価性) | `adapters/cloudflare`の薄いTS殻実装と同一`wasm32`バイナリ配備 | `workerd`および実エッジkubelet E2E、Scenario 6(2アダプタ等価性)通過 |
-| Phase 2(運用拡張とドッグフーディング) | Outbound Reverse Tunnel(`logs`/`exec`/`port-forward`)、CRD、Deployment/ReplicaSet | `lab v2`での継続ドッグフーディングとインバウンドポートゼロ維持 |
+| Phase 2a(硬化) | Issue #4の指摘の修正と回帰テスト、WebSocket Watchの定期bookmark、ADR 0004・0005 | 既存の全ゲートと、指摘ごとの回帰テスト |
+| Phase 2b(障害の隔離、Nodeの世代、vCluster) | 下の「Phase 2bの項目」 | TLA+・`stateright`・Kaniの更新、両アダプタでのScenario 6、vClusterの隔離シナリオ |
+| Phase 2c(運用拡張とドッグフーディング) | Outbound Reverse Tunnel(`logs`/`exec`/`port-forward`)、CRD、Deployment/ReplicaSet | `lab v2`での継続ドッグフーディングとインバウンドポートゼロ維持 |
+
+### Phase 2bの項目
+
+Phase 2aで見送った項目を、理由と合わせて残します。上から順に着手する方針です。
+
+| 項目 | 中身 | Phase 2aで見送った理由 |
+|---|---|---|
+| Facetのdump障害の隔離 | dumpに失敗したNamespaceだけを`503`にし、あとから読み込む | 親ランタイムの初期化とcoreの状態に「未読込のNamespace」が増え、P3の模型の更新が要る |
+| Pod削除の猶予期限 | `terminationGracePeriodSeconds`の期限をcoreが持ち、最短の期限をalarmの計算に入れる | coreに猶予期限の状態が無く、両アダプタの削除の流れが変わる |
+| Namespaceの二段の削除 | Facetの保存域が消えたことを確かめてからNamespaceを消す | 応答が`Terminating`に変わり、両アダプタを同時に変える必要がある([ADR 0003](../adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md)) |
+| Nodeの世代と`Ready`の持ち主 | 束縛とNodeRestrictionに`uid`を使い、`Ready`の値はkubeletの報告に従う | 保存形式と証明が変わる([ADR 0004](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)) |
+| 全リソースの`annotations` | CSINode以外の`annotations`も保存する | Secretの値が`last-applied-configuration`に入りうるため、ログへ出さない型を先に用意する(P6) |
+| vClusterと地域別クラスタ | 1 vClusterを1つのCluster DOに割り当て、地域を選べるようにする | 振り分けと認証の境界が増える([ADR 0005](../adr/0005-vcluster-and-regional-clusters.md)) |
+| `RuntimeClass`と`CSIDriver` | 読み取り専用で1種類ずつ提供する | 提供するまでは`404`でkubeletが動く([ADR 0004](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)) |
+| 実エッジでの実kubelet E2E | Cloudflare本番でScenario 1〜5を通す | 本番への接続と資格情報の承認が要る |
 
 ## 詳細チェックリスト
 
-Phase 0からPhase 1cまでの項目と、Phase 2の未着手項目を一覧にします。
+Phase 0からPhase 2aまでの項目と、Phase 2b以降の未着手項目を一覧にします。
 
 - [x] Phase 0: CNCF Sandbox基礎ファイル(`README.md`、`CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`SECURITY.md`、`GOVERNANCE.md`、`AGENTS.md`、`.gitignore`)整備
 - [x] Phase 0: アーキテクチャ設計図(`docs/artifact/coracle-architecture.drawio.svg`および2倍スケールPNG)作成
@@ -178,8 +201,14 @@ Phase 0からPhase 1cまでの項目と、Phase 2の未着手項目を一覧に�
 - [x] Phase 1c: Cloudflare DO/Facetsアダプタ実装(同一`wasm32`バイナリ、`ctx.facets`の`get()`/`abort()`/`delete()`、outbox、オンデマンドalarm、WebSocket Hibernation)
 - [x] Phase 1c: `workerd`上のalarm規約テスト(空状態で張らない、Lease失効でNotReady、意図とoutboxの再送で収束して解除)
 - [x] Phase 1c: `workerd`上のScenario 1〜5・Red Team・Facet障害のE2EとScenario 6(2アダプタ等価性)をCIへ追加
-- [ ] Phase 1c: 実エッジ(Cloudflare本番)での実kubelet E2E
-- [ ] Phase 2: Outbound Reverse Tunnel、CRD、Deployment対応と`lab v2`ドッグフーディング
+- [x] Phase 2a: Issue #4のコア・セキュリティ・Standalone・形式検証・E2Eの指摘を修正し、回帰テストを追加
+- [x] Phase 2a: WebSocket Watchの定期bookmark
+- [x] Phase 2a: Nodeの世代、`Ready`の持ち主、未提供APIの方針(ADR 0004)と、vCluster・地域別クラスタの設計(ADR 0005)
+- [ ] Phase 2b: Facetのdump障害の隔離、Pod削除の猶予期限、Namespaceの二段の削除
+- [ ] Phase 2b: Nodeの世代と`Ready`の持ち主の実装、全リソースの`annotations`、`RuntimeClass`と`CSIDriver`
+- [ ] Phase 2b: vClusterと地域別クラスタ
+- [ ] Phase 2b: 実エッジ(Cloudflare本番)での実kubelet E2E
+- [ ] Phase 2c: Outbound Reverse Tunnel、CRD、Deployment対応と`lab v2`ドッグフーディング
 
 ## 参考文献
 
@@ -187,6 +216,8 @@ Phase 0からPhase 1cまでの項目と、Phase 2の未着手項目を一覧に�
 - [ADR 0001: Functional Core and Dual Adapters](../adr/0001-functional-core-and-dual-adapters.md)
 - [ADR 0002: Formal Verification Stack](../adr/0002-formal-verification-stack.md)
 - [ADR 0003: Cloudflareアダプタの効果ジャーナル、outbox、オンデマンドalarmと共有のHTTP境界](../adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md)
+- [ADR 0004: Nodeの世代と認可、Readyの持ち主、未提供APIの404](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)
+- [ADR 0005: vClusterを既定にし、地域ごとにクラスタを作る](../adr/0005-vcluster-and-regional-clusters.md)
 - [Standalone隔離ランタイム 実kubelet接続 手順書](../runbooks/standalone-kubelet-e2e.md)
 - [Cloudflare DO/Facetsアダプタ workerd E2E 手順書](../runbooks/cloudflare-do-facets-e2e.md)
 - [TLA+ Specification: CoracleControlPlane.tla](../../spec/tla/CoracleControlPlane.tla)

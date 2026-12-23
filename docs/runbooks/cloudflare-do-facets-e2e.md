@@ -1,7 +1,7 @@
 ---
 title: Cloudflare DO/Facets アダプタ workerd E2E 手順書
 status: current
-updated: 2026-12-14
+updated: 2026-12-23
 sources:
   - docs/plans/0001-coracle-mvp-control-plane.md
   - docs/adr/0001-functional-core-and-dual-adapters.md
@@ -133,10 +133,10 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
 
 | 項目 | 状況 |
 |---|---|
-| 実エッジでの実 kubelet E2E | 未実施。Phase 1c の CI は手元の `workerd` までで、実 kubelet の E2E は Adapter 2 の `kubelet-e2e` ジョブで流している |
+| 実エッジでの実 kubelet E2E | 未実施(Phase 2b)。CI は手元の `workerd` までで、実 kubelet の E2E は Adapter 2 の `kubelet-e2e` ジョブで流している |
 | Pod の `binding` サブリソース | 両アダプタとも無い。スケジューラが中で bind する |
-| Pod 削除の猶予期限による alarm | core に猶予期限の概念が無いので、alarm の期限は Lease、未完了の意図、outbox の 3 つから求める |
-| WebSocket の Watch の定期 bookmark | 出さない。Chunked の Watch は出す |
+| Pod 削除の猶予期限による alarm | core に猶予期限の概念が無いので、alarm の期限は Lease、未完了の意図、outbox の 3 つから求める。Phase 2b で足す |
+| WebSocket の Watch の定期 bookmark | 書き込みがあったときにだけ、前に RV を送ってから 30 秒以上たっていれば出す(ADR 0003)。書き込みが無い間は RV も進まないので出さない。Chunked の Watch は 30 秒ごとに出す |
 
 ## トラブルシュート
 
