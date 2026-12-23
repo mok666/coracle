@@ -24,10 +24,13 @@ Issue #4 のレビューで、設計を決めてから直すべき問いが 3 �
 | 決めたこと | 中身 |
 |---|---|
 | 束縛に `uid` を持つ | Scheduler は `BindPod` の意図と Pod に、割り当てた時点の Node の `uid` を記録する。wire の `spec.nodeName` は名前のまま変えない |
-| 認可は 2 つとも比べる | ノードの資格情報は名前(`system:node:<name>`)しか持たない。そこで `NodeRestriction` は「呼び出し元の名前 = 束縛先の名前」に加えて「束縛に記録した `uid` = いま登録されている Node の `uid`」を求める。どちらかが欠ければ `403`(P5、fail-closed) |
+| 認可は 2 つとも比べる | ノードの資格情報は名前(`system:node:<name>`)しか持たない。そこで `NodeRestriction` は「呼び出し元の名前 = 束縛先の名前」に加えて「束縛に記録した `uid` = いま登録されている Node の `uid`」を求める。どちらかが欠ければ `403`(P5、fail-closed)。これで守れるのは前の世代の Pod だけで、次の行と組で初めて成り立つ |
+| 前の世代の資格情報を通さない | 上の照合は、呼び出し元がどの世代かを見ていない。旧 Node のトークンが生きていれば、後継の Node に新しく割り当てた Pod と、その Pod が参照する Secret まで読めてしまう。そこで Node の削除と同じ書き込みで旧資格情報を失効させるか、認証のときに資格情報の世代を今の Node と照合して、食い違えば `403` にする。登録(POST)、Lease、CSINode、開いたままの Watch にも同じ規則を掛ける |
 | 前の世代の Pod は GC で消す | Node を消すとき、その `uid` に束縛された Pod の `MarkDeleting` を、Node の削除と同じ書き込みで durable queue に積む。Finalizer は尊重し、Facet への配送は今の outbox に載せる(P3) |
 | Lease も世代に合わせる | Node を消すとき、同じ名前の Lease も消す。残った Lease で新しい Node が heartbeat 無しに `Ready` になるのを防ぐ(P4) |
-| Node の `DELETE` は最後に開く | 上の 4 つと TLA+ の更新がそろうまで `405` を返し続ける |
+| Node の `DELETE` は最後に開く | 上の 5 つと、下の「検証」の表の更新がすべてそろうまで `405` を返し続ける。とくに旧資格情報の失効または世代の照合は**必須条件**で、これを欠いたまま `DELETE` を開かない |
+
+資格情報の世代には、Node の `uid` ではなく、トークンを発行するたびに変わる識別子を使います。Node の `uid` は登録するまで決まらないからです。Node は登録に使われた識別子を覚え、削除した世代の識別子は「失効済み」として残します。静的トークンファイルには `uid` の列がありますが、今の実装は読み飛ばしているので、この列を使うか別の発行の仕組みを作るかは Phase 2b で決めます。どちらの場合も、同じ名前で登録し直す機械には新しいトークンを配ります。
 
 ### `Ready` の値は kubelet、生死は core が持つ
 
@@ -51,13 +54,14 @@ Issue #4 のレビューで、設計を決めてから直すべき問いが 3 �
 
 ### Positive
 
-- 作り直した Node が、前の Node の Pod と Secret に届かない。
+- 作り直した Node が、前の Node の Pod と Secret に届かない。前の Node のトークンも、作り直した Node の Pod と Secret に届かない。
 - `Ready=False` を報告した kubelet に Pod を割り当てない。
 - 未対応の API を、対応しているように見せない。
 
 ### Negative / Trade-offs
 
 - Pod と `BindPod` の保存形式が変わる。`uid` の無い既存の束縛は、読み込み時に今の Node の `uid` で埋める移行が要る。
+- 同じ名前で Node を作り直すたびに、トークンを発行し直す手間が増える。失効済みの識別子も持ち続ける。
 - Lease の失効で `Ready` が `False` ではなく `Unknown` になるので、Scenario 1 の期待値を変える。
 - `RuntimeClass` と `CSIDriver` を入れるまで、kubelet のログに LIST の失敗が残る。
 
@@ -67,7 +71,8 @@ Issue #4 のレビューで、設計を決めてから直すべき問いが 3 �
 |---|---|
 | P3 | TLA+ に Node の削除と再登録を足し、前の世代の Pod がいずれ消えることを確かめる |
 | P4 | `stateright` に「`Ready=False` を報告した Node には束縛しない」を足す |
-| P5 | Kani の `NodeRestriction` の証明に、`uid` の食い違いを拒む場合を足す |
+| P5 | Kani の `NodeRestriction` の証明に、束縛の `uid` の食い違いを拒む場合と、資格情報の世代の食い違いを拒む場合を足す |
+| P5(E2E) | Red Team のテストに「Node を削除して同じ名前で登録し直した後、旧トークンで新しい Pod、参照先の Secret、Lease を読み書きすると拒まれ、旧トークンでの再登録も拒まれる」を両アダプタで足す |
 
 ## Alternatives Considered
 

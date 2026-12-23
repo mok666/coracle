@@ -146,7 +146,7 @@ CIの`hack/e2e/kubelet-e2e.sh`は、上の確認に続けてPlan 0001のScenario
 
 | シナリオ | スクリプトの操作 | 期待結果 |
 |---|---|---|
-| Scenario 2 | `e2e`にPod `web`(`registry.k8s.io/pause`、Secret `app-ref`をvolumeで参照)を作る | Schedulerが`worker-1`へ割り当て、kubeletが`fieldSelector=spec.nodeName`のWatchで受けてコンテナを起動し、`Running`になる。containerdに`io.kubernetes.pod.name=web`のコンテナがある |
+| Scenario 2 | 実行ごとに名前の変わるNamespace(`e2e-<乱数>`)にPod `web`(`registry.k8s.io/pause`、Secret `app-ref`をvolumeで参照)を作る | Schedulerが`worker-1`へ割り当て、kubeletが`fieldSelector=spec.nodeName`のWatchで受けてコンテナを起動し、`Running`になる。containerdに`io.kubernetes.pod.name=web`のコンテナがある |
 | Scenario 4 | ノードのトークンで他Node・他ノードのLease・参照されていないSecret・Secret一覧を取る | すべて`403`。参照されているSecretと自Nodeは`200` |
 | Scenario 5 | ConfigMapを古い`resourceVersion`でPUTし、作成時のRVからWatchを再開する | `409`で更新されない。Watchは`MODIFIED`→`ADDED`×3をRV順に欠落なく届ける |
 | Scenario 3 | Finalizer付きPod `gc`を削除し、kubeletがコンテナを止めた後に`coracle-local`を再起動してからFinalizerを外す | 再起動後も削除中のまま残り、Finalizerを外すとGCで`404`になる |
@@ -155,7 +155,38 @@ CIの`hack/e2e/kubelet-e2e.sh`は、上の確認に続けてPlan 0001のScenario
 | Scenario 3(続き) | Pod `web`と`after`を削除する | どちらも`404`になり、containerdのコンテナも残らない |
 | Scenario 1(続き) | kubeletを止める | Leaseが切れてNodeが`Ready=True`でなくなる |
 
+途中で失敗したときは、この実行が作ったPodのコンテナだけを消します。Namespaceの名前とPodの`uid`の両方が合う物に限るので、同じcontainerdにあるほかのコンテナには触れません。
+
 Node登録とLease更新は親ストアの操作なので、それだけでは子Facetは作られません。空の`coracle-data`から始めたときは、先にNamespaceを作ってからSQLiteファイルを確かめます。
+
+## 旧版へ戻すときのCSINode注釈の保全
+
+CSINodeの`metadata.annotations`を保存するのは、Phase 2a(#6)からです。それより前の版は注釈を読み飛ばすので、旧版に戻してから同じCSINodeが更新されると、注釈の無い内容で上書きされます。新しい版へ戻しても、上書きされた値は戻りません。両アダプタに共通の制約なので、旧版へ戻す前に控えを取り、新しい版へ戻した後に確かめます。
+
+```bash
+CSINODES=https://127.0.0.1:6443/apis/storage.k8s.io/v1/csinodes   # Adapter 1 では Worker の URL
+api() { curl -fsS --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer ${ADMIN_TOKEN}" "$@"; }
+
+# 1. 旧版へ戻す前: kubelet を止めて書き込みを止め、注釈を控える
+api "$CSINODES" | jq '[.items[] | {name: .metadata.name, uid: .metadata.uid,
+  annotations: (.metadata.annotations // {})}]' > csinode-annotations.json
+
+# 2. 旧版で動かし、その後に新しい版へ戻す
+
+# 3. 戻した後: 控えにあって今は無い鍵だけを書き戻す。作り直された CSINode(uid が違う)には書かない
+jq -c '.[]' csinode-annotations.json | while read -r saved; do
+  name=$(jq -r '.name' <<<"$saved")
+  now=$(api "$CSINODES/$name") || { echo "skip ${name}: not found"; continue; }
+  patch=$(jq -c --argjson now "$now" 'select(.uid == $now.metadata.uid)
+    | (.annotations | with_entries(select(.key as $k | $now.metadata.annotations // {} | has($k) | not))) as $lost
+    | select($lost != {}) | {metadata: {annotations: $lost}}' <<<"$saved")
+  [ -n "$patch" ] || { echo "ok ${name}"; continue; }
+  api -X PATCH -H 'Content-Type: application/merge-patch+json' "$CSINODES/$name" -d "$patch" >/dev/null
+  echo "restored ${name}: ${patch}"
+done
+```
+
+3をもう一度実行し、すべてのCSINodeが`ok`になれば復元は終わりです。確かめてからkubeletを起動します。
 
 ## 参考文献
 

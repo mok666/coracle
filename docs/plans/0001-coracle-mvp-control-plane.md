@@ -166,9 +166,9 @@ flowchart LR
 |---|---|---|
 | Phase 1a(Rustコアと形式検証基盤) | `coracle-ports`、`coracle-core`、`coracle-verify`、`coracle-wasm`の実装と`wasm32`/ネイティブ両ビルド | `stateright`、Kani、`proptest`でP1〜P7をコア単体検証 |
 | Phase 1b(Standalone隔離アダプタと実kubelet E2E) | `coracle-local`(親Supervisor + `wasmtime`子Facet + `facets/<name>.sqlite` + 決定論的`abort()`障害注入)実装 | 実kubelet 1台でScenario 1〜5通過(任意タイミング障害注入でのP3収束含む) |
-| Phase 1c(Cloudflare DO/Facetsと等価性) | `adapters/cloudflare`の薄いTS殻実装と同一`wasm32`バイナリ配備 | `workerd`および実エッジkubelet E2E、Scenario 6(2アダプタ等価性)通過 |
-| Phase 2a(硬化) | Issue #4の指摘の修正と回帰テスト、WebSocket Watchの定期bookmark、ADR 0004・0005 | 既存の全ゲートと、指摘ごとの回帰テスト |
-| Phase 2b(障害の隔離、Nodeの世代、vCluster) | 下の「Phase 2bの項目」 | TLA+・`stateright`・Kaniの更新、両アダプタでのScenario 6、vClusterの隔離シナリオ |
+| Phase 1c(Cloudflare DO/Facetsと等価性) | `adapters/cloudflare`の薄いTS殻実装と同一`wasm32`バイナリ配備 | `workerd`上のScenario 1〜5とScenario 6(2アダプタ等価性)通過。実エッジでの実kubelet E2EはPhase 2bの通過条件へ移した |
+| Phase 2a(硬化) | Issue #4の指摘の修正と回帰テスト、WebSocket Watchの定期bookmark、ADR 0004・0005 | CIの7ジョブ(DCO、Rust Gates、MSRV、Kani、TLA+、Cloudflareの`workerd` E2EとScenario 6、Standaloneの実kubelet E2E)と、指摘ごとの回帰テスト。実エッジでの実kubelet E2Eは含めない |
+| Phase 2b(障害の隔離、Nodeの世代、vCluster) | 下の「Phase 2bの項目」 | TLA+・`stateright`・Kaniの更新、両アダプタでのScenario 6、vClusterの隔離シナリオ、実エッジでの実kubelet E2E(Scenario 1〜5) |
 | Phase 2c(運用拡張とドッグフーディング) | Outbound Reverse Tunnel(`logs`/`exec`/`port-forward`)、CRD、Deployment/ReplicaSet | `lab v2`での継続ドッグフーディングとインバウンドポートゼロ維持 |
 
 ### Phase 2bの項目
@@ -180,7 +180,7 @@ Phase 2aで見送った項目を、理由と合わせて残します。上から
 | Facetのdump障害の隔離 | dumpに失敗したNamespaceだけを`503`にし、あとから読み込む | 親ランタイムの初期化とcoreの状態に「未読込のNamespace」が増え、P3の模型の更新が要る |
 | Pod削除の猶予期限 | `terminationGracePeriodSeconds`の期限をcoreが持ち、最短の期限をalarmの計算に入れる | coreに猶予期限の状態が無く、両アダプタの削除の流れが変わる |
 | Namespaceの二段の削除 | Facetの保存域が消えたことを確かめてからNamespaceを消す | 応答が`Terminating`に変わり、両アダプタを同時に変える必要がある([ADR 0003](../adr/0003-cloudflare-effect-journal-and-on-demand-alarm.md)) |
-| Nodeの世代と`Ready`の持ち主 | 束縛とNodeRestrictionに`uid`を使い、`Ready`の値はkubeletの報告に従う | 保存形式と証明が変わる([ADR 0004](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)) |
+| Nodeの世代と`Ready`の持ち主 | 束縛とNodeRestrictionに`uid`を使い、旧世代の資格情報を失効させる(Nodeの`DELETE`を開く必須条件)。`Ready`の値はkubeletの報告に従う | 保存形式と証明が変わる([ADR 0004](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)) |
 | 全リソースの`annotations` | CSINode以外の`annotations`も保存する | Secretの値が`last-applied-configuration`に入りうるため、ログへ出さない型を先に用意する(P6) |
 | vClusterと地域別クラスタ | 1 vClusterを1つのCluster DOに割り当て、地域を選べるようにする | 振り分けと認証の境界が増える([ADR 0005](../adr/0005-vcluster-and-regional-clusters.md)) |
 | `RuntimeClass`と`CSIDriver` | 読み取り専用で1種類ずつ提供する | 提供するまでは`404`でkubeletが動く([ADR 0004](../adr/0004-node-incarnation-readiness-and-unserved-apis.md)) |

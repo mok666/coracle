@@ -136,7 +136,8 @@ CORACLE_WORKERD_URL=http://127.0.0.1:8787 \
 | 実エッジでの実 kubelet E2E | 未実施(Phase 2b)。CI は手元の `workerd` までで、実 kubelet の E2E は Adapter 2 の `kubelet-e2e` ジョブで流している |
 | Pod の `binding` サブリソース | 両アダプタとも無い。スケジューラが中で bind する |
 | Pod 削除の猶予期限による alarm | core に猶予期限の概念が無いので、alarm の期限は Lease、未完了の意図、outbox の 3 つから求める。Phase 2b で足す |
-| WebSocket の Watch の定期 bookmark | 書き込みがあったときにだけ、前に RV を送ってから 30 秒以上たっていれば出す(ADR 0003)。書き込みが無い間は RV も進まないので出さない。Chunked の Watch は 30 秒ごとに出す |
+| WebSocket の Watch の定期 bookmark | 購読している種別と Namespace に書き込みがあり、前に RV を送ってから 30 秒以上たっていれば出す(ADR 0003)。範囲外の書き込みだけのときや、書き込みが無い間は出さない。Chunked の Watch は 30 秒ごとに出す |
+| 旧版へ戻したときの CSINode の注釈 | Phase 2a より前の版は `metadata.annotations` を保存せず、更新で消す。戻す前に控え、復帰後に確かめる([手順](standalone-kubelet-e2e.md#旧版へ戻すときのcsinode注釈の保全)) |
 
 ## トラブルシュート
 
