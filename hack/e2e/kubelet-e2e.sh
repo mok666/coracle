@@ -17,6 +17,10 @@ BIN="${CORACLE_BIN:-target/debug/coracle-local}"
 WASM="${CORACLE_WASM:-target/wasm32-unknown-unknown/release/coracle_wasm.wasm}"
 NODE=worker-1
 ADDR=127.0.0.1:6443
+# 実行ごとに違う Namespace。coracle の uid は作成時の RV から決まる連番で、別の回の実行と
+# 重なりうるので、コンテナがこの実行の物かどうかは Namespace と Pod の uid の両方で見る。
+NS="e2e-$(openssl rand -hex 4)"
+declare -A POD_UID=() # Pod 名 → この実行で作った Pod の uid
 umask 077
 
 if [ ! -x "$WORK/kubelet" ]; then
@@ -60,17 +64,31 @@ stop_kubelet() {
   for _ in $(seq 1 30); do sudo kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
   echo "WARNING: kubelet (pid ${pid}) did not exit within 30s"
 }
-# 途中で失敗したときに残る、この試験の Namespace(e2e)のコンテナだけを消す。
+# containerd の Kubernetes 用 namespace にあるコンテナの ID。
+container_ids() { sudo ctr -n k8s.io containers ls -q; }
+# コンテナが属する Pod の「Namespace uid」。
+container_pod() {
+  sudo ctr -n k8s.io containers info "$1" 2>/dev/null \
+    | jq -er '"\(.Labels["io.kubernetes.pod.namespace"] // "") \(.Labels["io.kubernetes.pod.uid"] // "")"'
+}
+# 途中で失敗したときに残る、この実行が作った Pod のコンテナだけを消す。
 # 成功したときは kubelet が Pod の削除で片付け終えているので、消す物は無い。
 remove_leftover_containers() {
-  local id
-  for id in $(sudo ctr -n k8s.io containers ls -q 2>/dev/null); do
-    if [ "$(sudo ctr -n k8s.io containers info "$id" 2>/dev/null \
-      | jq -r '.Labels["io.kubernetes.pod.namespace"] // empty')" = "e2e" ]; then
-      echo "removing leftover container ${id}"
-      sudo ctr -n k8s.io tasks rm -f "$id" >/dev/null 2>&1 || true
-      sudo ctr -n k8s.io containers rm "$id" >/dev/null 2>&1 || true
-    fi
+  local ids id owner uid
+  [ "${#POD_UID[@]}" -gt 0 ] || return 0
+  if ! ids=$(container_ids); then
+    echo "WARNING: could not list containers; leftovers of Namespace ${NS} were not removed"
+    return 0
+  fi
+  for id in $ids; do
+    owner=$(container_pod "$id") || continue
+    for uid in "${POD_UID[@]}"; do
+      if [ "$owner" = "${NS} ${uid}" ]; then
+        echo "removing leftover container ${id} (Pod uid ${uid})"
+        sudo ctr -n k8s.io tasks rm -f "$id" >/dev/null 2>&1 || true
+        sudo ctr -n k8s.io containers rm "$id" >/dev/null 2>&1 || true
+      fi
+    done
   done
 }
 cleanup() {
@@ -81,7 +99,7 @@ cleanup() {
   if [ "$status" -ne 0 ]; then
     echo "----- coracle-local log -----"; tail -n 200 "$WORK/coracle.log" || true
     echo "----- kubelet log -----"; sudo tail -n 300 "$WORK/kubelet.log" || true
-    echo "----- pods -----"; api "https://${ADDR}/api/v1/namespaces/e2e/pods" 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, node: .spec.nodeName, phase: .status.phase, del: .metadata.deletionTimestamp}' || true
+    echo "----- pods -----"; api "https://${ADDR}/api/v1/namespaces/${NS}/pods" 2>/dev/null | jq -c '.items[]? | {name: .metadata.name, node: .spec.nodeName, phase: .status.phase, del: .metadata.deletionTimestamp}' || true
   fi
   # コンテナを消した後に作り直されないよう、kubelet を先に止める。
   if [ -n "$KUBELET_PID" ]; then stop_kubelet; fi
@@ -104,17 +122,34 @@ expect_code() {
   echo "ok: ${what} -> ${got}"
 }
 json_post() { api -X POST -H 'Content-Type: application/json' "$1" -d "$2"; }
-# kubelet が containerd に作った、Pod 名のラベルを持つコンテナの数。
+# この実行が作った Pod のコンテナの数。containerd に聞けなかったときは何も出さずに失敗し、
+# 0 件とは区別する。
 pod_containers() {
-  local n=0 id
-  for id in $(sudo ctr -n k8s.io containers ls -q); do
-    if [ "$(sudo ctr -n k8s.io containers info "$id" | jq -r '.Labels["io.kubernetes.pod.name"] // empty')" = "$1" ]; then
-      n=$((n + 1))
+  local ids id owner n=0
+  ids=$(container_ids) || return 1
+  for id in $ids; do
+    if ! owner=$(container_pod "$id"); then
+      # 一覧を取った後に消えたコンテナは数えない。まだ在るのに読めないなら照会の失敗。
+      ids=$(container_ids) || return 1
+      if grep -qxF -- "$id" <<<"$ids"; then return 1; fi
+      continue
     fi
+    if [ "$owner" = "${NS} ${POD_UID[$1]}" ]; then n=$((n + 1)); fi
   done
   echo "$n"
 }
-pod_url() { echo "https://${ADDR}/api/v1/namespaces/e2e/pods/$1"; }
+# Pod のコンテナが無くなるまで最長 90 秒待つ。照会に失敗した回は「無くなった」と数えない。
+wait_containers_gone() {
+  local left
+  for _ in $(seq 1 90); do
+    left=$(pod_containers "$1") || left="unknown: containerd query failed"
+    if [ "$left" = "0" ]; then return 0; fi
+    sleep 1
+  done
+  echo "ERROR: Pod $1 still has containers (${left})"
+  return 1
+}
+pod_url() { echo "https://${ADDR}/api/v1/namespaces/${NS}/pods/$1"; }
 wait_pod_running() {
   local name=$1 pod phase node
   for _ in $(seq 1 180); do
@@ -190,29 +225,34 @@ expect_code 401 "unregistered token" admin "https://${ADDR}/api/v1/nodes"
 
 # 子 Facet の SQLite は Namespace を作ると現れる。
 json_post "https://${ADDR}/api/v1/namespaces" \
-  '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"e2e"}}' >/dev/null
-[ -f "$WORK/data/facets/ns-e2e.sqlite" ] || { echo "ERROR: facets/ns-e2e.sqlite missing"; ls -l "$WORK/data/facets" || true; exit 1; }
+  "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"${NS}\"}}" >/dev/null
+[ -f "$WORK/data/facets/ns-${NS}.sqlite" ] || { echo "ERROR: facets/ns-${NS}.sqlite missing"; ls -l "$WORK/data/facets" || true; exit 1; }
 
 PAUSE_IMAGE="${PAUSE_IMAGE:-registry.k8s.io/pause:3.10}"
 pod_json() { # name, finalizers(JSON 配列), volumes(JSON 配列)
   cat <<JSON
-{"apiVersion":"v1","kind":"Pod","metadata":{"name":"$1","namespace":"e2e","finalizers":$2},
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"$1","namespace":"${NS}","finalizers":$2},
  "spec":{"containers":[{"name":"app","image":"${PAUSE_IMAGE}"}],"volumes":$3,
          "enableServiceLinks":false,"automountServiceAccountToken":false,
          "terminationGracePeriodSeconds":1}}
 JSON
 }
+# Pod を作り、uid を控える。引数は pod_json と同じ。
+create_pod() {
+  local uid
+  uid=$(json_post "https://${ADDR}/api/v1/namespaces/${NS}/pods" "$(pod_json "$@")" | jq -er '.metadata.uid')
+  POD_UID[$1]=$uid
+}
 
 echo "=== Scenario 2: Pod creation converges to Running through the kubelet's Watch ==="
-secret_url="https://${ADDR}/api/v1/namespaces/e2e/secrets"
-json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"app-ref","namespace":"e2e"},"data":{"k":"dmFsdWU="}}' >/dev/null
-json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"unrelated","namespace":"e2e"},"data":{"k":"c2VjcmV0"}}' >/dev/null
+secret_url="https://${ADDR}/api/v1/namespaces/${NS}/secrets"
+json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"app-ref"},"data":{"k":"dmFsdWU="}}' >/dev/null
+json_post "$secret_url" '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"unrelated"},"data":{"k":"c2VjcmV0"}}' >/dev/null
 # kubelet と同じ fieldSelector の Watch を横で取り、Running への遷移が Watch で届くことも見る。
-api -N "https://${ADDR}/api/v1/namespaces/e2e/pods?watch=true&fieldSelector=spec.nodeName%3D${NODE}" \
+api -N "https://${ADDR}/api/v1/namespaces/${NS}/pods?watch=true&fieldSelector=spec.nodeName%3D${NODE}" \
   >"$WORK/pod-watch.log" 2>/dev/null &
 WATCH_PID=$!
-json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" \
-  "$(pod_json web '[]' '[{"name":"ref","secret":{"secretName":"app-ref"}}]')" >/dev/null
+create_pod web '[]' '[{"name":"ref","secret":{"secretName":"app-ref"}}]'
 wait_pod_running web
 [ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: no containerd container for Pod web"; sudo ctr -n k8s.io containers ls || true; exit 1; }
 echo "containerd runs Pod web's container"
@@ -240,8 +280,8 @@ if node_api "${secret_url}/unrelated" 2>/dev/null | grep -q 'c2VjcmV0'; then
 fi
 
 echo "=== Scenario 5: CAS conflicts and Watch resume ==="
-cm_url="https://${ADDR}/api/v1/namespaces/e2e/configmaps"
-cm=$(json_post "$cm_url" '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cas","namespace":"e2e"},"data":{"v":"0"}}')
+cm_url="https://${ADDR}/api/v1/namespaces/${NS}/configmaps"
+cm=$(json_post "$cm_url" '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cas"},"data":{"v":"0"}}')
 rv0=$(jq -r '.metadata.resourceVersion' <<<"$cm")
 api -X PUT -H 'Content-Type: application/json' "${cm_url}/cas" \
   -d "$(jq -c '.data.v="1"' <<<"$cm")" >/dev/null
@@ -253,7 +293,7 @@ api -N --max-time 5 "${cm_url}?watch=true&resourceVersion=${rv0}" >"$WORK/cm-wat
 resume_pid=$!
 sleep 1
 for n in a b c; do
-  json_post "$cm_url" "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"w-${n}\",\"namespace\":\"e2e\"}}" >/dev/null
+  json_post "$cm_url" "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"w-${n}\"}}" >/dev/null
 done
 wait "$resume_pid" 2>/dev/null || true
 got=$(jq -r '"\(.type) \(.object.metadata.name)"' "$WORK/cm-watch.log" | tr '\n' ',')
@@ -265,13 +305,12 @@ echo "resumed Watch: $got (rv $rvs)"
 rv_before_restart=$(api "${cm_url}/cas" | jq -r '.metadata.resourceVersion')
 
 echo "=== Scenario 3: Finalizer + partial failure (coracle-local restart) converge to GC ==="
-json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" "$(pod_json gc '["e2e.coracle.dev/hold"]' '[]')" >/dev/null
+create_pod gc '["e2e.coracle.dev/hold"]' '[]'
 wait_pod_running gc
 term=$(api -X DELETE "$(pod_url gc)")
 [ "$(jq -r '.metadata.deletionTimestamp // empty' <<<"$term")" != "" ] || { echo "ERROR: DELETE did not mark Pod gc terminating"; exit 1; }
 # kubelet が Watch で削除を受け、コンテナを実際に止める。
-for _ in $(seq 1 90); do [ "$(pod_containers gc)" = "0" ] && break; sleep 1; done
-[ "$(pod_containers gc)" = "0" ] || { echo "ERROR: kubelet did not stop Pod gc's containers"; exit 1; }
+wait_containers_gone gc
 echo "kubelet stopped Pod gc's containers; the Finalizer still holds the object"
 [ "$(api "$(pod_url gc)" | jq -r '.metadata.finalizers[0]')" = "e2e.coracle.dev/hold" ]
 # 部分障害: Finalizer が残ったまま親 Supervisor を落として起こし直す。
@@ -303,7 +342,7 @@ wait_pod_running web
 [ "$(pod_containers web)" -ge 1 ] || { echo "ERROR: Pod web's container is gone after the restart"; exit 1; }
 # web の Running は再起動前に保存された値なので、つなぎ直した証拠にならない。再起動後に作った
 # Pod を kubelet が新しく起動して報告することで確かめる。
-json_post "https://${ADDR}/api/v1/namespaces/e2e/pods" "$(pod_json after '[]' '[]')" >/dev/null
+create_pod after '[]' '[]'
 wait_pod_running after
 [ "$(pod_containers after)" -ge 1 ] || { echo "ERROR: no containerd container for Pod after"; exit 1; }
 echo "the kubelet started a Pod created after the restart"
@@ -321,13 +360,13 @@ echo "=== Scenario 3 (cont.): the kubelet cleans up deleted Pods ==="
 # kubelet を止める前に Pod を消し、コンテナを kubelet 自身に片付けさせる。
 for name in web after; do api -X DELETE "$(pod_url "$name")" >/dev/null; done
 for name in web after; do
-  left=""
+  gone=""
   for _ in $(seq 1 90); do
-    left=$(pod_containers "$name")
-    if [ "$left" = "0" ] && [ "$(code_of "$ADMIN_TOKEN" "$(pod_url "$name")")" = "404" ]; then left=done; break; fi
+    if [ "$(code_of "$ADMIN_TOKEN" "$(pod_url "$name")")" = "404" ]; then gone=1; break; fi
     sleep 1
   done
-  [ "$left" = "done" ] || { echo "ERROR: Pod ${name} was not cleaned up (containers left: ${left})"; exit 1; }
+  [ -n "$gone" ] || { echo "ERROR: Pod ${name} was not deleted"; exit 1; }
+  wait_containers_gone "$name"
 done
 echo "Pods web and after are gone, and so are their containers"
 
