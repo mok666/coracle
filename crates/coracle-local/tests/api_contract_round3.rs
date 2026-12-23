@@ -427,10 +427,20 @@ async fn heartbeat_lease_finalizer_release_completes_deletion() {
     let item = format!("{base}{LEASES}/node-a");
     let term = json_of(delete(&http, &item, ADMIN).await, 200, "delete lease").await;
     assert!(term["metadata"]["deletionTimestamp"].is_string());
+    // The Lease expires and the Node turns NotReady before the Finalizer is released.
+    {
+        let mut cp = srv.runtime().cp.lock().unwrap();
+        cp.clock_mut().advance(60_000).unwrap();
+        assert_eq!(cp.reconcile_leases().unwrap(), vec!["node-a".to_owned()]);
+    }
+    let node_url = format!("{base}/api/v1/nodes/node-a");
+    let ready = |node: &Value| node["status"]["conditions"][0]["status"].clone();
     let mut body = term.clone();
     body["metadata"]["finalizers"] = json!([]);
     json_of(put(&http, &item, NODE_A, &body).await, 200, "release").await;
     assert_eq!(get(&http, &item, ADMIN).await.status(), 404);
+    let node = json_of(get(&http, &node_url, ADMIN).await, 200, "node").await;
+    assert_eq!(ready(&node), "False", "the release is not a heartbeat");
     // A plain heartbeat on a fresh Lease still works.
     json_of(
         post(
@@ -444,6 +454,8 @@ async fn heartbeat_lease_finalizer_release_completes_deletion() {
         "re-create lease",
     )
     .await;
+    let node = json_of(get(&http, &node_url, ADMIN).await, 200, "node").await;
+    assert_eq!(ready(&node), "True", "a new Lease is a heartbeat");
     srv.shutdown().await;
 }
 
@@ -482,7 +494,7 @@ async fn kubelet_manages_only_its_own_csinode() {
         json!({
             "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
             "metadata": {"name": name,
-                "annotations": {"storage.alpha.kubernetes.io/migrated-plugins": ""}},
+                "annotations": {"storage.alpha.kubernetes.io/migrated-plugins": "kubernetes.io/x"}},
             "spec": {"drivers": []},
         })
     };
@@ -493,6 +505,11 @@ async fn kubelet_manages_only_its_own_csinode() {
     )
     .await;
     assert_eq!(created["kind"], "CSINode");
+    let migrated = json!({"storage.alpha.kubernetes.io/migrated-plugins": "kubernetes.io/x"});
+    assert_eq!(
+        created["metadata"]["annotations"], migrated,
+        "annotations are stored"
+    );
     let mut cur = json_of(
         get(&http, &format!("{coll}/node-a"), NODE_A).await,
         200,
@@ -515,6 +532,7 @@ async fn kubelet_manages_only_its_own_csinode() {
         updated["spec"]["drivers"][0]["nodeID"], "node-a",
         "{updated}"
     );
+    assert_eq!(updated["metadata"]["annotations"], migrated);
 
     // Another Node's CSINode, a listing, and a malformed spec are refused.
     json_of(

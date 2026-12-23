@@ -1167,6 +1167,7 @@ async fn stalled_watch_send_is_bounded_by_timeout_seconds() {
     // fills every buffer, so the short deadline is reached while `send` is blocked.
     flood_configmap(&srv, 200);
     let baseline = subscribers(&srv);
+    let requested = tokio::time::Instant::now();
     let stalled = get(
         &http,
         &format!(
@@ -1182,7 +1183,48 @@ async fn stalled_watch_send_is_bounded_by_timeout_seconds() {
     // No shutdown: only the deadline can release it.
     let rt = srv.runtime().clone();
     wait_subscribers(&rt, baseline, Duration::from_secs(8)).await;
+    // The deadline itself released it: not earlier than 3 s, and not much later.
+    let held = requested.elapsed();
+    assert!(
+        (Duration::from_secs(3)..Duration::from_secs(6)).contains(&held),
+        "timeoutSeconds=3 ended the Watch after {held:?}"
+    );
     drop(rt);
     drop(stalled);
+    srv.shutdown().await;
+}
+
+/// Once `timeoutSeconds` has passed nothing more is queued, even though the stream has
+/// free buffer slots: a Watch that is already over (`0`) never sends its initial list.
+/// Repeated, because the bug was a race between the deadline and the free slot.
+#[tokio::test]
+async fn watch_past_its_deadline_queues_no_frame() {
+    let dir = TempDir::new().unwrap();
+    let http = Client::new();
+    let (srv, base) = boot(test_config(dir.path()), &http, true).await;
+    for i in 0..4 {
+        json_of(
+            post(
+                &http,
+                &format!("{base}{CMS}"),
+                ADMIN,
+                &cm_obj("default", &format!("c{i}"), &[], &[]),
+            )
+            .await,
+            201,
+            "cm",
+        )
+        .await;
+    }
+    for round in 0..30 {
+        let resp = get(
+            &http,
+            &format!("{base}{CMS}?watch=true&timeoutSeconds=0&allowWatchBookmarks=true"),
+            ADMIN,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "", "round {round}");
+    }
     srv.shutdown().await;
 }
