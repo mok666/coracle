@@ -160,7 +160,7 @@ mod tests {
         assert!(LabelSelector::parse("a=b,c!=d").is_ok());
     }
 
-    /// Native twin of the Kani harness `proof_p6_selector_clause_split_symbolic_separator`.
+    /// The whole visitor on every ASCII separator (Kani proves the split itself, on bytes).
     #[test]
     fn unit_p6_only_a_comma_splits_selector_clauses() {
         for sep in 0u8..128 {

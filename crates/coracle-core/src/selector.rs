@@ -121,31 +121,37 @@ pub fn visit_selector_clauses<'a>(
 
     let bytes = trimmed.as_bytes();
     let mut start = 0usize;
-    let mut idx = 0usize;
-
-    while idx <= bytes.len() {
-        let at_end = idx == bytes.len();
-        let is_comma = !at_end && bytes[idx] == b',';
-        if at_end || is_comma {
-            let Some(clause) = trimmed.get(start..idx) else {
-                return Err(ApiError::Invalid {
-                    reason: "invalid selector slice".to_owned(),
-                });
-            };
-            let clause = clause.trim_ascii();
-            if clause.is_empty() {
-                return Err(ApiError::Invalid {
-                    reason: "empty clause in selector".to_owned(),
-                });
-            }
-            let (k, v, negated) = parse_pair_borrowed(clause)?;
-            visit(k, v, negated);
-            start = idx.saturating_add(1);
+    loop {
+        let end = clause_end(bytes, start);
+        let Some(clause) = trimmed.get(start..end) else {
+            return Err(ApiError::Invalid {
+                reason: "invalid selector slice".to_owned(),
+            });
+        };
+        let clause = clause.trim_ascii();
+        if clause.is_empty() {
+            return Err(ApiError::Invalid {
+                reason: "empty clause in selector".to_owned(),
+            });
         }
-        idx = idx.saturating_add(1);
+        let (k, v, negated) = parse_pair_borrowed(clause)?;
+        visit(k, v, negated);
+        if end >= bytes.len() {
+            return Ok(());
+        }
+        start = end.saturating_add(1);
     }
+}
 
-    Ok(())
+/// End of the clause that starts at `start`: the index of the next `,`, or the length of
+/// the input. Kept apart from the slicing so that Kani can prove the split over fully
+/// symbolic bytes (Invariant P6).
+pub(crate) fn clause_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b',' {
+        end = end.saturating_add(1);
+    }
+    end
 }
 
 fn parse_selector_clauses<T>(

@@ -11,7 +11,9 @@ use coracle_ports::{
 use crate::authz::Authorizer;
 use crate::lease::compute_lease_expiry;
 use crate::meta::check_cas;
-use crate::selector::{parse_pair_borrowed, visit_selector_clauses, FieldSelector, LabelSelector};
+use crate::selector::{
+    clause_end, parse_pair_borrowed, visit_selector_clauses, FieldSelector, LabelSelector,
+};
 
 /// P1 & P6: `ResourceVersion::checked_next` never overflows and is strictly monotonic.
 #[kani::proof]
@@ -187,9 +189,9 @@ fn check_selector_visitor(input: &str, expected: Option<usize>) {
 /// with empty values (`a=,a=`) and with `!=` / `==` next to multi-byte UTF-8 scalars
 /// (`\u{65e5}!=a,\u{e9}==b`), and rejects an empty trailing clause. The per-clause
 /// operator parsing over *symbolic* bytes is proven by `proof_p6_selectors_panic_free`,
-/// the split itself over a symbolic separator by
-/// `proof_p6_selector_clause_split_symbolic_separator`. Multi-byte scalars and the
-/// rejected trailing clause are pinned on concrete inputs here.
+/// the split over *symbolic* bytes by `proof_p6_selector_clause_split_symbolic`. Their
+/// composition, multi-byte scalars and the rejected trailing clause are pinned on
+/// concrete inputs here.
 #[kani::proof]
 #[kani::unwind(16)]
 fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
@@ -198,32 +200,24 @@ fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
     check_selector_visitor("a=b,", None);
 }
 
-/// P6: The clause visitor splits on `,` and on nothing else, over a *symbolic* separator
-/// and symbolic keys: `<k1>=<sep><k2>=` is two clauses keyed `k1` and `k2` exactly when
-/// `sep` is a comma, and one clause keyed `k1` for each of the other 127 ASCII bytes
-/// (operators, whitespace and control characters included).
+/// P6: The clause split over *fully symbolic* bytes and start: a clause never contains a
+/// `,`, ends only at a `,` or at the end of the input, and stays in bounds. Applied from
+/// 0 and then behind each `,`, it therefore yields exactly the comma-separated clauses.
 ///
-/// The shape is fixed and only three bytes are symbolic: a fully symbolic multi-clause
-/// buffer makes every slice boundary symbolic and exhausted the CI runner's memory.
+/// Only the index arithmetic is under proof here. Slicing a `str` at symbolic positions
+/// (the whole visitor on a symbolic buffer) does not fit the CI runner's memory and time.
 #[kani::proof]
-#[kani::unwind(8)]
-fn proof_p6_selector_clause_split_symbolic_separator() {
-    let k1: u8 = kani::any();
-    let k2: u8 = kani::any();
-    let sep: u8 = kani::any();
-    kani::assume(k1.is_ascii_alphanumeric() && k2.is_ascii_alphanumeric() && sep.is_ascii());
-    let bytes = [k1, b'=', sep, k2, b'='];
-    if let Ok(input) = core::str::from_utf8(&bytes) {
-        let mut clauses = 0usize;
-        let result = visit_selector_clauses(input, |k, _v, negated| {
-            let want = if clauses == 0 { k1 } else { k2 };
-            assert!(k.len() == 1 && k.as_bytes()[0] == want);
-            assert!(!negated);
-            clauses += 1;
-        });
-        assert!(result.is_ok());
-        assert!(clauses == if sep == b',' { 2 } else { 1 });
-    }
+#[kani::unwind(10)]
+fn proof_p6_selector_clause_split_symbolic() {
+    let bytes: [u8; 8] = kani::any();
+    let start: usize = kani::any();
+    kani::assume(start <= bytes.len());
+    let end = clause_end(&bytes, start);
+    assert!(start <= end && end <= bytes.len());
+    assert!(end == bytes.len() || bytes[end] == b',');
+    let inside: usize = kani::any();
+    kani::assume(start <= inside && inside < end);
+    assert!(bytes[inside] != b',');
 }
 
 /// Checks one input through both public selector parsers: panic-free, every stored
