@@ -5,7 +5,7 @@
 // On the hibernatable WebSocket Watch: a client whose selector filters everything out
 // still receives a periodic BOOKMARK, without any timer or alarm.
 
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 const ADMIN = "Bearer admin-token-0123456789";
@@ -250,5 +250,50 @@ describe("WebSocket Watch bookmarks", () => {
     expect(rvs[2]).toBeGreaterThan(rvs[1] as number);
     // A client that did not ask for bookmarks gets none.
     expect(silent.map((f) => f.type)).toEqual(["ADDED"]);
+  });
+
+  it("never signals writes outside the watched kind and namespace", async () => {
+    const stub = cluster("ws-bookmark-scope");
+    await bootstrap(stub);
+    const asked = await openWatch(stub, `${ONLY_MINE}&allowWatchBookmarks=true`);
+    await admin(stub, "clock/advance?ms=31000");
+    // Another kind, the same kind in another namespace, another kind in this namespace.
+    expect(
+      await post(stub, "/api/v1/namespaces", {
+        apiVersion: "v1",
+        kind: "Namespace",
+        metadata: { name: "other" },
+      }),
+    ).toBe(201);
+    expect(await post(stub, "/api/v1/namespaces/other/configmaps", configMap("x"))).toBe(201);
+    expect(
+      await post(stub, "/api/v1/namespaces/default/secrets", {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: "s" },
+      }),
+    ).toBe(201);
+    // Frames keep their order: had one of those writes sent a BOOKMARK, it would be first.
+    expect(await post(stub, CM, configMap("mine"))).toBe(201);
+    await until(() => asked.length >= 1);
+    expect(asked.map((f) => f.type)).toEqual(["ADDED"]);
+  });
+
+  it("starts the interval of a connection whose attachment predates it", async () => {
+    const stub = cluster("ws-bookmark-legacy");
+    await bootstrap(stub);
+    const asked = await openWatch(stub, `${ONLY_MINE}&allowWatchBookmarks=true`);
+    await runInDurableObject(stub, (_, state) => {
+      for (const ws of state.getWebSockets("watch")) {
+        const { rv_sent_at: _dropped, ...legacy } = ws.deserializeAttachment();
+        ws.serializeAttachment(legacy);
+      }
+    });
+    expect(await post(stub, CM, configMap("a"))).toBe(201);
+    await admin(stub, "clock/advance?ms=31000");
+    expect(await post(stub, CM, configMap("b"))).toBe(201);
+    expect(await post(stub, CM, configMap("mine"))).toBe(201);
+    await until(() => asked.length >= 2);
+    expect(asked.map((f) => f.type)).toEqual(["BOOKMARK", "ADDED"]);
   });
 });

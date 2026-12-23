@@ -31,6 +31,8 @@ export interface StreamFrames {
   frames: unknown[];
   close: boolean;
   cursor: number;
+  /** An event of the watched kind and namespace was processed, even if filtered out. */
+  in_scope: boolean;
 }
 
 export interface Effects {

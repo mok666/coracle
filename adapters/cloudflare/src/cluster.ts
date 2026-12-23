@@ -59,8 +59,11 @@ interface WsAttachment {
   spec: WatchStreamSpec;
   /** Absolute `timeoutSeconds` deadline (epoch ms), if any. */
   deadline: number | null;
-  /** When this client last received a resourceVersion: an event or a BOOKMARK (epoch ms). */
-  rv_sent_at: number;
+  /**
+   * When this client last received a resourceVersion: an event or a BOOKMARK (epoch ms).
+   * Absent on a connection opened before this field existed, which survives a deploy.
+   */
+  rv_sent_at?: number;
 }
 
 interface ExecResult {
@@ -648,13 +651,18 @@ export class ClusterSupervisor extends DurableObject<Cloudflare.Env> {
         const att = s.ws.deserializeAttachment() as WsAttachment | null;
         if (att) {
           const now = this.now();
-          let sentAt = att.rv_sent_at;
+          let sentAt = att.rv_sent_at ?? now;
           if (sf.frames.length > 0) {
             sentAt = now;
-          } else if (att.spec.allow_bookmarks && now - sentAt >= BOOKMARK_INTERVAL_MS) {
+          } else if (
+            sf.in_scope &&
+            att.spec.allow_bookmarks &&
+            now - sentAt >= BOOKMARK_INTERVAL_MS
+          ) {
             // The resourceVersion only moves on commits, so a periodic BOOKMARK needs no
-            // timer or alarm (either would keep the DO from hibernating): the commit that
-            // left this client behind sends it.
+            // timer or alarm (either would keep the DO from hibernating): a commit of the
+            // watched kind and namespace that the selector filtered out sends it. Commits
+            // elsewhere never do, so the frame's timing says nothing about them.
             this.sendBookmark(sf.stream);
             sentAt = now;
           }
