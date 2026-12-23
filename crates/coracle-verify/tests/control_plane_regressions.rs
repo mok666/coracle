@@ -18,7 +18,7 @@ use coracle_ports::{
     ResourceKind, ResourceVersion, RoleBinding, StateStorePort, SupervisorState, Verb,
     WatchEventKind, WatchOptions,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -27,6 +27,8 @@ use std::rc::Rc;
 struct Persisted {
     /// Remaining `save_supervisor_state` calls that fail.
     fail_saves: u32,
+    /// Remaining writes of a Node object that fail.
+    fail_node_puts: u32,
     saves: u32,
     saved: Option<SupervisorState>,
     /// Number of `BindPod` intents in each successful save, in order.
@@ -58,6 +60,15 @@ impl StateStorePort for FlakyStore {
         self.inner.list(kind, namespace)
     }
     fn put(&mut self, obj: KubeObject) -> Result<(), ApiError> {
+        if obj.kind() == ResourceKind::Node {
+            let mut p = self.persisted.borrow_mut();
+            if p.fail_node_puts > 0 {
+                p.fail_node_puts -= 1;
+                return Err(ApiError::Invalid {
+                    reason: "injected Node write failure".to_owned(),
+                });
+            }
+        }
         self.inner.put(obj)
     }
     fn delete(&mut self, key: &ResourceKey) -> Result<Option<KubeObject>, ApiError> {
@@ -104,6 +115,7 @@ fn make_cp() -> (Cp, Rc<RefCell<Persisted>>) {
 }
 
 const ADMIN: CallerIdentity = CallerIdentity::ClusterAdmin;
+const NODE_LEASES: &str = "kube-node-lease";
 
 fn ns(name: &str, finalizers: &[&str]) -> KubeObject {
     let mut meta = ObjectMeta::new(name, None);
@@ -475,8 +487,17 @@ fn failed_supervisor_state_saves_are_retried_and_never_acknowledged() {
     let pod_key = ResourceKey::namespaced(ResourceKind::Pod, "default", "p");
     let cur = cp.get(&ADMIN, &pod_key).unwrap();
     persisted.borrow_mut().fail_saves = 2;
-    let _ = cp.remove_pod_finalizer(&ADMIN, "default", "p", "hold", cur.meta().resource_version);
-    let _ = cp.reconcile_facets();
+    // The removal itself is stored and the queued MarkDeleting covers the rest, so only
+    // the reconciliation reports its failed save to the caller.
+    cp.remove_pod_finalizer(&ADMIN, "default", "p", "hold", cur.meta().resource_version)
+        .unwrap();
+    let err = cp.reconcile_facets().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected supervisor-state save failure"),
+        "{err}"
+    );
+    assert_eq!(persisted.borrow().fail_saves, 0, "both failures were used");
     assert!(cp.has_unsaved_state());
     // ...and the next idle reconciliation (nothing changes in memory) retries it.
     cp.reconcile_facets().unwrap();
@@ -495,6 +516,144 @@ fn failed_supervisor_state_saves_are_retried_and_never_acknowledged() {
         .unwrap()
         .bindings
         .is_empty());
+}
+
+/// Releasing the last Finalizer of a terminating Pod that no queued intent covers (e.g.
+/// written by an older process) secures the `FinalizeDelete` first: if that cannot be
+/// saved the request fails and the Pod is untouched, so it can simply be retried.
+#[test]
+fn uncovered_finalizer_release_is_all_or_nothing() {
+    let (mut cp, persisted) = make_cp();
+    cp.create(&ADMIN, ns("default", &[])).unwrap();
+    let key = ResourceKey::namespaced(ResourceKind::Pod, "default", "p");
+    let created = cp.create(&ADMIN, pod("default", "p")).unwrap();
+    let KubeObject::Pod(mut p) = created else {
+        unreachable!()
+    };
+    p.meta.finalizers = vec!["hold".to_owned()];
+    p.meta.deletion_timestamp = Some(5);
+    let rv = p.meta.resource_version;
+    cp.facets_mut()
+        .facet_put(
+            &FacetId::Namespace("default".to_owned()),
+            KubeObject::Pod(p.clone()),
+        )
+        .unwrap();
+    assert!(cp.pending_intents().is_empty());
+
+    persisted.borrow_mut().fail_saves = 1;
+    assert!(cp
+        .remove_pod_finalizer(&ADMIN, "default", "p", "hold", rv)
+        .is_err());
+    assert_eq!(cp.get(&ADMIN, &key).unwrap(), KubeObject::Pod(p));
+    assert!(cp.pending_intents().is_empty());
+
+    // The same request succeeds once storage does, and the Pod is collected.
+    cp.remove_pod_finalizer(&ADMIN, "default", "p", "hold", rv)
+        .unwrap();
+    assert!(matches!(
+        persisted.borrow().saved.as_ref().unwrap().intents.as_slice(),
+        [FacetIntent::FinalizeDelete { name, .. }] if name == "p"
+    ));
+    cp.reconcile_facets().unwrap();
+    assert_eq!(cp.get(&ADMIN, &key).unwrap_err().status_code(), 404);
+}
+
+/// The heartbeat Lease is stored before its Node turns Ready. If that second write fails
+/// the heartbeat still succeeds (the Lease exists), and the next renewal catches up.
+#[test]
+fn heartbeat_succeeds_even_if_marking_the_node_ready_fails() {
+    let (mut cp, persisted) = make_cp();
+    let node_caller = CallerIdentity::Node("n1".to_owned());
+    let node_ready = |cp: &Cp| match cp
+        .get(&ADMIN, &ResourceKey::cluster(ResourceKind::Node, "n1"))
+        .unwrap()
+    {
+        KubeObject::Node(n) => n.ready,
+        _ => unreachable!(),
+    };
+    cp.create(&node_caller, node("n1")).unwrap();
+    assert_eq!(cp.reconcile_leases().unwrap(), vec!["n1".to_owned()]);
+
+    let KubeObject::Lease(mut l) = lease(NODE_LEASES, "n1", &[]) else {
+        unreachable!()
+    };
+    l.renew_time_ms = 1_000;
+    persisted.borrow_mut().fail_node_puts = 1;
+    let created = cp.create(&node_caller, KubeObject::Lease(l)).unwrap();
+    assert_eq!(cp.get(&node_caller, &created.key()).unwrap(), created);
+    assert!(!node_ready(&cp), "the failed write left the Node NotReady");
+
+    // PUT heartbeat: the same rule, then a renewal that reaches the Node.
+    let KubeObject::Lease(l) = created else {
+        unreachable!()
+    };
+    persisted.borrow_mut().fail_node_puts = 1;
+    let rv = l.meta.resource_version;
+    let l = cp
+        .update_node_lease(&node_caller, Verb::Update, l, rv)
+        .unwrap();
+    assert!(!node_ready(&cp));
+    let rv = l.meta.resource_version;
+    cp.update_node_lease(&node_caller, Verb::Update, l, rv)
+        .unwrap();
+    assert!(node_ready(&cp));
+}
+
+/// Clock that jumps past every Lease after a set number of reads.
+#[derive(Debug, Default)]
+struct JumpingClock {
+    /// Reads left before the jump (`None` = never jumps).
+    reads_left: Cell<Option<u32>>,
+}
+
+impl ClockPort for JumpingClock {
+    fn now_millis(&self) -> u64 {
+        match self.reads_left.get() {
+            Some(0) => 1_000_000,
+            Some(n) => {
+                self.reads_left.set(Some(n - 1));
+                1_000
+            }
+            None => 1_000,
+        }
+    }
+}
+
+/// A placement discarded while it is applied (the Node's Lease expires between the
+/// eligibility scan and the bind) is not reported as scheduled; one that is only waiting
+/// for its Child Facet is.
+#[test]
+fn schedule_reports_only_placements_that_hold() {
+    let node_caller = CallerIdentity::Node("n1".to_owned());
+    for expires_in_between in [true, false] {
+        let mut cp = ControlPlane::new(
+            InMemoryStateStore::new(),
+            InMemoryWatchBus::new(),
+            JumpingClock::default(),
+            SimulatedFacetSupervisor::new(AdapterProfile::StandaloneWasmtime),
+            Vec::new(),
+        );
+        cp.create(&ADMIN, ns("default", &[])).unwrap();
+        cp.create(&node_caller, node("n1")).unwrap();
+        cp.renew_lease(&node_caller, "n1", 40_000).unwrap();
+        cp.create(&ADMIN, pod("default", "p")).unwrap();
+        if expires_in_between {
+            // One read for the eligibility scan; the bind's own re-check reads later.
+            cp.clock_mut().reads_left.set(Some(1));
+        }
+        let scheduled = cp.schedule_pending_pods().unwrap();
+        let bound = cp.authoritative_binding("default", "p");
+        if expires_in_between {
+            assert!(scheduled.is_empty(), "{scheduled:?}");
+            assert_eq!(bound, None);
+        } else {
+            let want = ("default".to_owned(), "p".to_owned(), "n1".to_owned());
+            assert_eq!(scheduled, vec![want]);
+            assert_eq!(bound, Some("n1"));
+        }
+        assert!(cp.pending_intents().is_empty());
+    }
 }
 
 /// A durable BindPod replayed after the Node's Lease expired does not bind the Pod: the
