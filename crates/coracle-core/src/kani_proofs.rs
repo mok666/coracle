@@ -82,7 +82,7 @@ fn proof_p5_anonymous_always_denied() {
     };
 
     let res_idx: u8 = kani::any();
-    kani::assume(res_idx < 9);
+    kani::assume(res_idx < 10);
     let resource = match res_idx {
         0 => ResourceKind::Namespace,
         1 => ResourceKind::Node,
@@ -92,7 +92,8 @@ fn proof_p5_anonymous_always_denied() {
         5 => ResourceKind::ConfigMap,
         6 => ResourceKind::Secret,
         7 => ResourceKind::Service,
-        _ => ResourceKind::ServiceAccount,
+        8 => ResourceKind::ServiceAccount,
+        _ => ResourceKind::CsiNode,
     };
 
     let is_discovery: bool = kani::any();
@@ -185,15 +186,44 @@ fn check_selector_visitor(input: &str, expected: Option<usize>) {
 /// `LabelSelector::parse` splits multi-clause selectors correctly: two accepted clauses
 /// with empty values (`a=,a=`) and with `!=` / `==` next to multi-byte UTF-8 scalars
 /// (`\u{65e5}!=a,\u{e9}==b`), and rejects an empty trailing clause. The per-clause
-/// operator parsing over *symbolic* bytes is proven by `proof_p6_selectors_panic_free`;
-/// a symbolic multi-clause buffer exhausted the CI runner's memory, so the clause
-/// splitting is pinned on concrete inputs here.
+/// operator parsing over *symbolic* bytes is proven by `proof_p6_selectors_panic_free`,
+/// the split itself over a symbolic separator by
+/// `proof_p6_selector_clause_split_symbolic_separator`. Multi-byte scalars and the
+/// rejected trailing clause are pinned on concrete inputs here.
 #[kani::proof]
 #[kani::unwind(16)]
 fn proof_p6_selector_clauses_multi_clause_utf8_panic_free() {
     check_selector_visitor("a=,a=", Some(2));
     check_selector_visitor("\u{65e5}!=a,\u{e9}==b", Some(2));
     check_selector_visitor("a=b,", None);
+}
+
+/// P6: The clause visitor splits on `,` and on nothing else, over a *symbolic* separator
+/// and symbolic keys: `<k1>=<sep><k2>=` is two clauses keyed `k1` and `k2` exactly when
+/// `sep` is a comma, and one clause keyed `k1` for each of the other 127 ASCII bytes
+/// (operators, whitespace and control characters included).
+///
+/// The shape is fixed and only three bytes are symbolic: a fully symbolic multi-clause
+/// buffer makes every slice boundary symbolic and exhausted the CI runner's memory.
+#[kani::proof]
+#[kani::unwind(8)]
+fn proof_p6_selector_clause_split_symbolic_separator() {
+    let k1: u8 = kani::any();
+    let k2: u8 = kani::any();
+    let sep: u8 = kani::any();
+    kani::assume(k1.is_ascii_alphanumeric() && k2.is_ascii_alphanumeric() && sep.is_ascii());
+    let bytes = [k1, b'=', sep, k2, b'='];
+    if let Ok(input) = core::str::from_utf8(&bytes) {
+        let mut clauses = 0usize;
+        let result = visit_selector_clauses(input, |k, _v, negated| {
+            let want = if clauses == 0 { k1 } else { k2 };
+            assert!(k.len() == 1 && k.as_bytes()[0] == want);
+            assert!(!negated);
+            clauses += 1;
+        });
+        assert!(result.is_ok());
+        assert!(clauses == if sep == b',' { 2 } else { 1 });
+    }
 }
 
 /// Checks one input through both public selector parsers: panic-free, every stored

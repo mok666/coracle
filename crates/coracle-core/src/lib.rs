@@ -155,4 +155,25 @@ mod tests {
         assert!(FieldSelector::parse("no_operator").is_err());
         assert!(LabelSelector::parse("a=b,c!=d").is_ok());
     }
+
+    /// Native twin of the Kani harness `proof_p6_selector_clause_split_symbolic_separator`.
+    #[test]
+    fn unit_p6_only_a_comma_splits_selector_clauses() {
+        for sep in 0u8..128 {
+            let input = format!("a={}b=", char::from(sep));
+            let mut keys = Vec::new();
+            let result = selector::visit_selector_clauses(&input, |k, _, negated| {
+                keys.push((k.to_owned(), negated));
+            });
+            assert!(result.is_ok(), "{input:?}");
+            let want: &[&str] = if sep == b',' { &["a", "b"] } else { &["a"] };
+            assert_eq!(
+                keys,
+                want.iter()
+                    .map(|k| ((*k).to_owned(), false))
+                    .collect::<Vec<_>>(),
+                "{input:?}"
+            );
+        }
+    }
 }
