@@ -3,6 +3,7 @@
 
 pub mod authz;
 pub mod control_plane;
+pub mod defaults;
 pub mod lease;
 pub mod memory;
 pub mod meta;
@@ -14,6 +15,9 @@ mod kani_proofs;
 
 pub use authz::Authorizer;
 pub use control_plane::{ControlPlane, DeleteOutcome, DeletePreconditions};
+pub use defaults::{
+    default_pod_spec, default_volume, DEFAULT_TOKEN_EXPIRATION_SECONDS, DEFAULT_VOLUME_MODE,
+};
 pub use lease::{compute_lease_expiry, is_lease_valid};
 pub use memory::{
     AdapterProfile, InMemoryStateStore, InMemoryWatchBus, ManualClock, SimulatedFacetSupervisor,

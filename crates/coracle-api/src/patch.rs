@@ -440,10 +440,12 @@ fn remove(root: &mut Value, path: &[String]) -> Result<Value, HttpError> {
     }
 }
 
-/// The value an `add` at `path` would overwrite (object member that already exists);
-/// array insertion displaces nothing.
+/// The value an `add` at `path` would overwrite: the whole document for the root, or an
+/// object member that already exists. Array insertion displaces nothing.
 fn displaced_by_add<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
-    let (last, parent) = path.split_last()?;
+    let Some((last, parent)) = path.split_last() else {
+        return Some(doc);
+    };
     match get_ref(doc, parent).ok()? {
         Value::Object(m) => m.get(last),
         _ => None,
@@ -497,8 +499,9 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
     };
     // Running size of the intermediate document: every value that is inserted
     // (add/replace/copy) is charged *before* it is cloned or inserted, and every value it
-    // displaces (replace, add over an existing key, remove) is credited back, so the limit
-    // applies to the document's real size rather than to the sum of all writes.
+    // displaces (replace, remove, and add/move/copy over an existing value) is credited
+    // back, so the limit applies to the document's real size rather than to the sum of all
+    // writes. A move itself is neutral: the value it takes out is the value it puts in.
     let mut doc_size = approx_size_within(target, MAX_PATCHED_DOC_BYTES).ok_or_else(too_large)?;
     let charge = |doc_size: &mut usize, v: &Value| -> Result<(), HttpError> {
         let budget = MAX_PATCHED_DOC_BYTES.saturating_sub(*doc_size);
@@ -559,11 +562,22 @@ fn json_patch(target: &Value, patch: &Value) -> Result<Value, HttpError> {
                 if path.starts_with(&src) && path.len() > src.len() {
                     return Err(HttpError::invalid("cannot move a value into its own child"));
                 }
+                if path == src {
+                    // A no-op by RFC 6902, for the document root as well.
+                    get_ref(&doc, &src)?;
+                    continue;
+                }
                 let v = remove(&mut doc, &src)?;
+                if let Some(old) = displaced_by_add(&doc, &path) {
+                    credit(&mut doc_size, old);
+                }
                 add(&mut doc, &path, v)?;
             }
             "copy" => {
                 let src = get_ref(&doc, &from()?)?;
+                if let Some(old) = displaced_by_add(&doc, &path) {
+                    credit(&mut doc_size, old);
+                }
                 // Budget check happens on the borrowed source, before any clone.
                 charge(&mut doc_size, src)?;
                 let v = src.clone();
@@ -775,6 +789,53 @@ mod tests {
         assert_eq!(
             apply_patch(PatchKind::Json, &t, &grow).unwrap_err().code,
             413
+        );
+    }
+
+    #[test]
+    fn json_patch_budget_credits_values_overwritten_by_add_move_and_copy() {
+        const BIG: usize = 1_500_000;
+        let big = |c: &str| c.repeat(BIG);
+        let ok = |t: &Value, p: Value| apply_patch(PatchKind::Json, t, &p).unwrap();
+        let code = |t: &Value, p: Value| apply_patch(PatchKind::Json, t, &p).unwrap_err().code;
+        // `add` at the root replaces the whole document.
+        let t = json!({"a": big("a"), "b": big("b")});
+        let next = json!({"c": big("c"), "d": big("d")});
+        assert_eq!(
+            ok(&t, json!([{"op": "add", "path": "", "value": next}])),
+            next
+        );
+        // A move over an existing value frees that value for the operations behind it.
+        let grow = json!({"op": "add", "path": "/c", "value": big("c")});
+        let moved = ok(
+            &t,
+            json!([{"op": "move", "from": "/a", "path": "/b"}, grow]),
+        );
+        assert_eq!(moved, json!({"b": big("a"), "c": big("c")}));
+        // A move to a new place frees nothing.
+        assert_eq!(
+            code(
+                &t,
+                json!([{"op": "move", "from": "/a", "path": "/z"}, grow])
+            ),
+            413
+        );
+        // A copy over an existing value is charged net of it.
+        let copied = ok(&t, json!([{"op": "copy", "from": "/a", "path": "/b"}]));
+        assert_eq!(copied, json!({"a": big("a"), "b": big("a")}));
+        assert_eq!(
+            code(&t, json!([{"op": "copy", "from": "/a", "path": "/z"}])),
+            413
+        );
+        // Moving a value onto itself changes neither the document nor the budget.
+        let small = json!({"a": 1});
+        assert_eq!(
+            ok(&small, json!([{"op": "move", "from": "/a", "path": "/a"}])),
+            small
+        );
+        assert_eq!(
+            code(&small, json!([{"op": "move", "from": "/x", "path": "/x"}])),
+            422
         );
     }
 
