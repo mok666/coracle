@@ -841,8 +841,6 @@ async fn e2e_background_controllers_schedule_with_system_clock() {
         .json()
         .await
         .unwrap();
-    let stored =
-        coracle_local::wire::parse_time(lease["spec"]["renewTime"].as_str().unwrap()).unwrap();
-    assert!(stored >= stamped && stored <= wall_ms());
+    assert_eq!(lease["spec"]["renewTime"], created["spec"]["renewTime"]);
     srv.shutdown().await;
 }
