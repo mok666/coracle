@@ -534,6 +534,34 @@ async fn kubelet_manages_only_its_own_csinode() {
     );
     assert_eq!(updated["metadata"]["annotations"], migrated);
 
+    // A PATCH that names the resourceVersion it was decided on (as the annotation restore
+    // of the rollback runbook does) never overwrites a later writer.
+    let body = |rv: &Value, value: &str| json!({"metadata": {"resourceVersion": rv, "annotations": {"example.com/k": value}}});
+    let read_rv = updated["metadata"]["resourceVersion"].clone();
+    let own = format!("{coll}/node-a");
+    let newer = json_of(
+        patch(&http, &own, ADMIN, MERGE, &body(&read_rv, "newer")).await,
+        200,
+        "patch at the current resourceVersion",
+    )
+    .await;
+    assert_eq!(newer["metadata"]["annotations"]["example.com/k"], "newer");
+    json_of(
+        patch(
+            &http,
+            &own,
+            ADMIN,
+            MERGE,
+            &body(&read_rv, "from an old backup"),
+        )
+        .await,
+        409,
+        "patch at a stale resourceVersion",
+    )
+    .await;
+    let kept = json_of(get(&http, &own, ADMIN).await, 200, "after the conflict").await;
+    assert_eq!(kept, newer, "a refused patch changes nothing");
+
     // Another Node's CSINode, a listing, and a malformed spec are refused.
     json_of(
         post(&http, &coll, NODE_A, &csi("node-b")).await,

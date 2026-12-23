@@ -161,32 +161,37 @@ Node登録とLease更新は親ストアの操作なので、それだけでは�
 
 ## 旧版へ戻すときのCSINode注釈の保全
 
-CSINodeの`metadata.annotations`を保存するのは、Phase 2a(#6)からです。それより前の版は注釈を読み飛ばすので、旧版に戻してから同じCSINodeが更新されると、注釈の無い内容で上書きされます。新しい版へ戻しても、上書きされた値は戻りません。両アダプタに共通の制約なので、旧版へ戻す前に控えを取り、新しい版へ戻した後に確かめます。
+CSINodeの`metadata.annotations`を保存するのは、Phase 2a(#6)からです。それより前の版は注釈を読み飛ばすので、旧版に戻してから同じCSINodeが更新されると、注釈の無い内容で上書きされます。新しい版へ戻しても、上書きされた値は戻りません。両アダプタに共通の制約なので、旧版へ戻す前に`hack/csinode-annotations.sh`で控えを取り、新しい版へ戻した後に書き戻します。**控えを取れるまで、旧版へ切り替えてはいけません。**
 
 ```bash
-CSINODES=https://127.0.0.1:6443/apis/storage.k8s.io/v1/csinodes   # Adapter 1 では Worker の URL
-api() { curl -fsS --cacert coracle-data/tls/ca.crt -H "Authorization: Bearer ${ADMIN_TOKEN}" "$@"; }
+export CORACLE_SERVER=https://127.0.0.1:6443
+export CORACLE_CA_FILE=coracle-data/tls/ca.crt
+export ADMIN_TOKEN                      # グループ system:masters のトークン
+BACKUP=csinode-annotations.$(date +%Y%m%d-%H%M%S).json
 
-# 1. 旧版へ戻す前: kubelet を止めて書き込みを止め、注釈を控える
-api "$CSINODES" | jq '[.items[] | {name: .metadata.name, uid: .metadata.uid,
-  annotations: (.metadata.annotations // {})}]' > csinode-annotations.json
+# 1. kubelet を止めて書き込みを止め、控えを取る。
+#    「BACKUP OK」が出なければここで止め、旧版へ切り替えない。
+hack/csinode-annotations.sh backup "$BACKUP" && echo "BACKUP OK"
 
-# 2. 旧版で動かし、その後に新しい版へ戻す
+# 2. 一覧に全ノードが載り、注釈の数が合うことを確かめてから、旧版へ切り替える
 
-# 3. 戻した後: 控えにあって今は無い鍵だけを書き戻す。作り直された CSINode(uid が違う)には書かない
-jq -c '.[]' csinode-annotations.json | while read -r saved; do
-  name=$(jq -r '.name' <<<"$saved")
-  now=$(api "$CSINODES/$name") || { echo "skip ${name}: not found"; continue; }
-  patch=$(jq -c --argjson now "$now" 'select(.uid == $now.metadata.uid)
-    | (.annotations | with_entries(select(.key as $k | $now.metadata.annotations // {} | has($k) | not))) as $lost
-    | select($lost != {}) | {metadata: {annotations: $lost}}' <<<"$saved")
-  [ -n "$patch" ] || { echo "ok ${name}"; continue; }
-  api -X PATCH -H 'Content-Type: application/merge-patch+json' "$CSINODES/$name" -d "$patch" >/dev/null
-  echo "restored ${name}: ${patch}"
-done
+# 3. 新しい版へ戻した後、kubelet を起動する前に書き戻す
+hack/csinode-annotations.sh restore "$BACKUP" && echo "RESTORE OK"
+
+# 4. もう一度実行し、すべて ok(または理由の分かる skip)になることを確かめて、kubelet を起動する
+hack/csinode-annotations.sh restore "$BACKUP" && echo "VERIFIED"
 ```
 
-3をもう一度実行し、すべてのCSINodeが`ok`になれば復元は終わりです。確かめてからkubeletを起動します。
+Cloudflareアダプタでの接続先と認証は[Cloudflare側の手順書](cloudflare-do-facets-e2e.md#旧版へ戻すときの-csinode-注釈の保全)に示します。スクリプトは次の規則で動きます。
+
+| 場面 | 動き |
+|---|---|
+| 控えの取得に失敗した(接続できない、`200`以外、`CSINodeList`でない) | 控えを作らず、`0`以外で終わる。検証を通った内容だけを、一時ファイルからの改名で控えにする |
+| 同じ名前の控えがある | 上書きせずに断る。旧版へ戻した後に取り直して、注釈の無い内容で控えを潰すことを防ぐ |
+| 書き戻す鍵 | 控えにあって今は無い鍵だけ。今ある値は変えない |
+| 読んだ後にほかの書き手がCSINodeを変えた | PATCHに読んだ時点の`resourceVersion`を付けるので、`409 Conflict`で断られる。読み直して、欠けた鍵を判定し直す(5回まで) |
+| CSINodeが作り直された(`uid`が違う)、消えた | 書かずに`skip`と出す |
+| 控えを取った接続先と違う | 書かずに断る |
 
 ## 参考文献
 

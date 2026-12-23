@@ -1138,6 +1138,29 @@ async fn run_script(t: &mut Target) -> (Vec<Step>, Vec<u64>) {
         )
         .await;
     assert!(csi["metadata"]["annotations"].is_object(), "{csi}");
+    let csi_patch = json!({"metadata": {
+        "resourceVersion": csi["metadata"]["resourceVersion"],
+        "annotations": {"example.com/k": "v"}}});
+    for (what, want) in [
+        (
+            "CSINode annotations patched at the resourceVersion read",
+            200,
+        ),
+        (
+            "CSINode annotations patched at a stale resourceVersion",
+            409,
+        ),
+    ] {
+        s.patch(
+            what,
+            "/apis/storage.k8s.io/v1/csinodes/node-1",
+            ADMIN,
+            MERGE,
+            &csi_patch,
+            want,
+        )
+        .await;
+    }
     let mut vol = pod_obj("default", "volumes", &[], &["s1"]);
     vol["spec"]["volumes"].as_array_mut().unwrap().push(
         json!({"name": "tok", "projected": {"sources": [

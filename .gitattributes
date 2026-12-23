@@ -1,0 +1,2 @@
+# シェルスクリプトは Windows で checkout しても LF のまま使う。
+*.sh text eol=lf
